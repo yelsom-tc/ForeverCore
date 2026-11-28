@@ -38,6 +38,9 @@
 #include "SpellInfo.h"
 #include "Trainer.h"
 #include "WorldPacket.h"
+#ifdef ELUNA
+#include "LuaEngine.h"
+#endif
 
 enum class TabardVendorType : int32
 {
@@ -182,6 +185,11 @@ void WorldSession::HandleGossipHelloOpcode(WorldPackets::NPC::Hello& packet)
     }
 
     _player->PlayerTalkClass->ClearMenus();
+#ifdef ELUNA
+    if (Eluna* e = GetPlayer()->GetEluna())
+        if (e->OnGossipHello(_player, unit))
+            return;
+#endif
     if (!unit->AI()->OnGossipHello(_player))
     {
 //        _player->TalkedToCreature(unit->GetEntry(), unit->GetGUID());
@@ -200,6 +208,9 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::NPC::GossipSelec
     if (!_player->PlayerTalkClass->GetInteractionData().IsInteractingWith(packet.GossipUnit, PlayerInteractionType::Gossip))
         return;
 
+#ifdef ELUNA
+    Item* item = nullptr;
+#endif
     Creature* unit = nullptr;
     GameObject* go = nullptr;
     if (packet.GossipUnit.IsCreatureOrVehicle())
@@ -220,6 +231,25 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::NPC::GossipSelec
             return;
         }
     }
+#ifdef ELUNA
+    else if (packet.GossipUnit.IsItem())
+    {
+        item = _player->GetItemByGuid(packet.GossipUnit);
+        if (!item)
+        {
+            TC_LOG_DEBUG("network", "WORLD: HandleGossipSelectOptionOpcode - {} not found.", packet.GossipUnit.ToString());
+            return;
+        }
+    }
+    else if (packet.GossipUnit.IsPlayer())
+    {
+        if (_player->GetGUID() != packet.GossipUnit || uint32(packet.GossipID) != _player->PlayerTalkClass->GetGossipMenu().GetMenuId())
+        {
+            TC_LOG_DEBUG("network", "WORLD: HandleGossipSelectOptionOpcode - {} not found.", packet.GossipUnit.ToString());
+            return;
+        }
+    }
+#endif
     else
     {
 
@@ -243,15 +273,40 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::NPC::GossipSelec
         return;
     }
 
+#ifdef ELUNA
+    // Lua-driven gossip on items and on the player itself (no C++ AI exists for these)
+    if (item || packet.GossipUnit.IsPlayer())
+    {
+        if (Eluna* e = GetPlayer()->GetEluna())
+        {
+            if (item)
+                e->HandleGossipSelectOption(_player, item, gossipMenuItem->Sender, gossipMenuItem->Action, packet.PromotionCode);
+            else
+                e->HandleGossipSelectOption(_player, uint32(packet.GossipID), gossipMenuItem->Sender, gossipMenuItem->Action, packet.PromotionCode);
+        }
+        return;
+    }
+#endif
+
     if (!packet.PromotionCode.empty())
     {
         if (unit)
         {
+#ifdef ELUNA
+            if (Eluna* e = GetPlayer()->GetEluna())
+                if (e->OnGossipSelectCode(_player, unit, gossipMenuItem->Sender, gossipMenuItem->Action, packet.PromotionCode.c_str()))
+                    return;
+#endif
             if (!unit->AI()->OnGossipSelectCode(_player, packet.GossipID, gossipMenuItem->OrderIndex, packet.PromotionCode.c_str()))
                 _player->OnGossipSelect(unit, packet.GossipOptionID, packet.GossipID);
         }
         else
         {
+#ifdef ELUNA
+            if (Eluna* e = GetPlayer()->GetEluna())
+                if (e->OnGossipSelectCode(_player, go, gossipMenuItem->Sender, gossipMenuItem->Action, packet.PromotionCode.c_str()))
+                    return;
+#endif
             if (!go->AI()->OnGossipSelectCode(_player, packet.GossipID, gossipMenuItem->OrderIndex, packet.PromotionCode.c_str()))
                 _player->OnGossipSelect(go, packet.GossipOptionID, packet.GossipID);
         }
@@ -260,11 +315,21 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::NPC::GossipSelec
     {
         if (unit)
         {
+#ifdef ELUNA
+            if (Eluna* e = GetPlayer()->GetEluna())
+                if (e->OnGossipSelect(_player, unit, gossipMenuItem->Sender, gossipMenuItem->Action))
+                    return;
+#endif
             if (!unit->AI()->OnGossipSelect(_player, packet.GossipID, gossipMenuItem->OrderIndex))
                 _player->OnGossipSelect(unit, packet.GossipOptionID, packet.GossipID);
         }
         else
         {
+#ifdef ELUNA
+            if (Eluna* e = GetPlayer()->GetEluna())
+                if (e->OnGossipSelect(_player, go, gossipMenuItem->Sender, gossipMenuItem->Action))
+                    return;
+#endif
             if (!go->AI()->OnGossipSelect(_player, packet.GossipID, gossipMenuItem->OrderIndex))
                 _player->OnGossipSelect(go, packet.GossipOptionID, packet.GossipID);
         }

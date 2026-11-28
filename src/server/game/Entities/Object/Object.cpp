@@ -48,6 +48,9 @@
 #include "VMapFactory.h"
 #include "VMapManager.h"
 #include "World.h"
+#ifdef ELUNA
+#include "LuaEngine.h"
+#endif
 #include <G3D/Vector3.h>
 #include <sstream>
 
@@ -1159,6 +1162,11 @@ void WorldObject::SetMap(Map* map)
     }
     m_currMap = map;
     m_mapId = map->GetId();
+#ifdef ELUNA
+    // Reset MAP processor
+    if (elunaMapEvents)
+        elunaMapEvents.reset();
+#endif
     m_InstanceId = map->GetInstanceId();
     if (IsStoredInWorldObjectGridContainer())
         m_currMap->AddWorldObject(this);
@@ -3170,3 +3178,36 @@ template TC_GAME_API void WorldObject::GetCreatureListWithOptionsInGrid(std::vec
 template TC_GAME_API void WorldObject::GetPlayerListInGrid(std::list<Player*>&, float, bool) const;
 template TC_GAME_API void WorldObject::GetPlayerListInGrid(std::deque<Player*>&, float, bool) const;
 template TC_GAME_API void WorldObject::GetPlayerListInGrid(std::vector<Player*>&, float, bool) const;
+
+#ifdef ELUNA
+Eluna* WorldObject::GetEluna() const
+{
+    if (Map const* map = FindMap())
+        return map->GetEluna();
+
+    return nullptr;
+}
+
+ElunaEventProcessor* WorldObject::GetElunaEvents(int32 mapId)
+{
+    Eluna* eluna = mapId == -1 ? sWorld->GetEluna() : GetEluna();
+    if (!eluna)
+        return nullptr;
+
+    EventMgr* mgr = eluna->eventMgr.get();
+    if (!mgr)
+        return nullptr;
+
+    // Select the correct ProcessorInfo slot
+    std::unique_ptr<ElunaProcessorInfo>& info = (mapId == -1) ? elunaWorldEvents : elunaMapEvents;
+
+    // Lazily create processor + ProcessorInfo handle
+    if (!info)
+    {
+        uint64 id = mgr->CreateObjectProcessor(this);
+        info = std::make_unique<ElunaProcessorInfo>(mgr, id);
+    }
+
+    return mgr->GetObjectProcessor(info->GetProcessorId());
+}
+#endif

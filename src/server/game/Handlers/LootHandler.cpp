@@ -37,6 +37,9 @@
 #include "Player.h"
 #include "SpellMgr.h"
 #include "World.h"
+#ifdef ELUNA
+#include "LuaEngine.h"
+#endif
 
 class AELootCreatureCheck
 {
@@ -195,6 +198,10 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
             SendPacket(packet.Write());
         }
 
+#ifdef ELUNA
+        if (Eluna* e = player->GetEluna())
+            e->OnLootMoney(player, uint32(loot->gold));
+#endif
         loot->LootMoney();
 
         // Delete the money loot record from the DB

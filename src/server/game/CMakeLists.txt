@@ -10,11 +10,25 @@
 
 GroupSources(${CMAKE_CURRENT_SOURCE_DIR})
 
+# Eluna: exclude method sets for other emulators, or the whole engine if disabled
+set(ELUNA_EXCLUDE_DIRS)
+if(ELUNA)
+  list(APPEND ELUNA_EXCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}/LuaEngine/methods/Mangos
+    ${CMAKE_CURRENT_SOURCE_DIR}/LuaEngine/methods/CMangos
+    ${CMAKE_CURRENT_SOURCE_DIR}/LuaEngine/methods/VMangos
+    ${CMAKE_CURRENT_SOURCE_DIR}/LuaEngine/methods/AzerothCore
+    ${CMAKE_CURRENT_SOURCE_DIR}/LuaEngine/modules)
+else()
+  list(APPEND ELUNA_EXCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/LuaEngine)
+endif()
+
 CollectIncludeDirectories(
   ${CMAKE_CURRENT_SOURCE_DIR}
   PUBLIC_INCLUDES
   EXCLUDE
-  ${CMAKE_CURRENT_SOURCE_DIR}/PrecompiledHeaders)
+  ${CMAKE_CURRENT_SOURCE_DIR}/PrecompiledHeaders
+  ${ELUNA_EXCLUDE_DIRS})
 
 # Provide an interface target for the game project to allow
 # dependent projects to build meanwhile.
@@ -35,7 +49,8 @@ CollectAndAddSourceFiles(
   game
   ${CMAKE_CURRENT_SOURCE_DIR}
   EXCLUDE
-  ${CMAKE_CURRENT_SOURCE_DIR}/PrecompiledHeaders)
+  ${CMAKE_CURRENT_SOURCE_DIR}/PrecompiledHeaders
+  ${ELUNA_EXCLUDE_DIRS})
 
 target_include_directories(game
   PRIVATE
@@ -74,4 +89,13 @@ endif()
 # Generate precompiled header
 if(USE_COREPCH)
   add_cxx_pch(game PrecompiledHeaders/gamePCH.h)
+endif()
+
+if(ELUNA)
+  if(UNIX)
+    install(DIRECTORY LuaEngine/extensions DESTINATION bin/lua_scripts/)
+  elseif(WIN32)
+    install(DIRECTORY LuaEngine/extensions DESTINATION "${CMAKE_INSTALL_PREFIX}/lua_scripts/")
+  endif()
+  add_subdirectory(LuaEngine)
 endif()

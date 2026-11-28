@@ -1280,6 +1280,9 @@ enum Language
     LANG_NERUBIAN             = 307,
     LANG_TONGUES_OF_SANCTUARY = 308,
     LANG_HARANI               = 309,
+#ifdef ELUNA
+    LANG_MAX_LANGUAGE         = LANG_HARANI,
+#endif
 };
 
 enum TeamId

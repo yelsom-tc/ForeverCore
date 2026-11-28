@@ -52,6 +52,9 @@
 #include "WorldSession.h"
 #include <G3D/g3dmath.h>
 #include <numeric>
+#ifdef ELUNA
+#include "LuaEngine.h"
+#endif
 
 class Aura;
 //
@@ -5772,6 +5775,12 @@ void AuraEffect::HandlePeriodicTriggerSpellAuraTick(Unit* target, Unit* caster) 
     {
         if (Unit* triggerCaster = triggeredSpellInfo->NeedsToBeTriggeredByCaster(m_spellInfo) ? caster : target)
         {
+#ifdef ELUNA
+            if (Creature* c = target->ToCreature())
+                if (caster)
+                    if (Eluna* e = caster->GetEluna())
+                        e->OnDummyEffect(triggerCaster, GetId(), SpellEffIndex(GetEffIndex()), c);
+#endif
             triggerCaster->CastSpell(target, triggerSpellId, CastSpellExtraArgsInit{
                 .TriggerFlags = TRIGGERED_FULL_MASK & ~(TRIGGERED_IGNORE_POWER_COST | TRIGGERED_IGNORE_REAGENT_COST),
                 .TriggeringAura = this

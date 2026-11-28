@@ -31,6 +31,9 @@
 #include "OutdoorPvPMgr.h"
 #include "Player.h"
 #include "ScenarioMgr.h"
+#ifdef ELUNA
+#include "LuaEngine.h"
+#endif
 #include "ScriptMgr.h"
 #include "World.h"
 #include "WorldStateMgr.h"
@@ -367,7 +370,13 @@ bool MapManager::DestroyMap(Map* map)
 
     // Free up the instance id and allow it to be reused for normal dungeons, bgs and arenas
     if (map->IsBattlegroundOrArena() || (map->IsDungeon() && !map->GetMapDifficulty()->HasResetSchedule()))
+    {
+#ifdef ELUNA
+        if (Eluna* e = map->GetEluna())
+            e->FreeInstanceId(map->GetInstanceId());
+#endif
         sMapMgr->FreeInstanceId(map->GetInstanceId());
+    }
 
     // erase map
     return true;

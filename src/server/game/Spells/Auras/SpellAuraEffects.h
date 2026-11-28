@@ -103,6 +103,10 @@ class TC_GAME_API AuraEffect
         void HandleShapeshiftBoosts(Unit* target, bool apply) const;
 
         SpellEffectInfo const& GetSpellEffectInfo() const { return m_effectInfo; }
+#ifdef ELUNA
+        // aliasing weak reference that shares the owning Aura's lifetime tracking
+        Trinity::unique_weak_ptr<AuraEffect> GetWeakPtr() const { return GetBase()->GetEffectWeakPtr(SpellEffIndex(GetEffIndex())); }
+#endif
 
     private:
         Aura* const m_base;

@@ -42,6 +42,9 @@
 #include "Vehicle.h"
 #include "World.h"
 #include <sstream>
+#ifdef ELUNA
+#include "LuaEngine.h"
+#endif
 
 class ChargeDropEvent : public BasicEvent
 {
@@ -2160,6 +2163,11 @@ void Aura::CallScriptDispel(DispelInfo* dispelInfo)
 
         script->_FinishScriptCall();
     }
+#ifdef ELUNA
+    if (Unit* caster = GetCaster())
+        if (Eluna* e = caster->GetEluna())
+            e->OnAuraDispel(this, dispelInfo);
+#endif
 }
 
 void Aura::CallScriptAfterDispel(DispelInfo* dispelInfo)
@@ -2202,6 +2210,12 @@ bool Aura::CallScriptEffectApplyHandlers(AuraEffect const* aurEff, AuraApplicati
         script->_FinishScriptCall();
     }
 
+#ifdef ELUNA
+    if (!preventDefault)
+        if (Unit* target = aurApp->GetTarget())
+            if (Eluna* e = target->GetEluna())
+                preventDefault = e->OnAuraApplication(aurApp->GetBase(), aurEff, target, uint8(mode), true);
+#endif
     return preventDefault;
 }
 
@@ -2220,6 +2234,12 @@ bool Aura::CallScriptEffectRemoveHandlers(AuraEffect const* aurEff, AuraApplicat
 
         script->_FinishScriptCall();
     }
+#ifdef ELUNA
+    if (!preventDefault)
+        if (Unit* target = aurApp->GetTarget())
+            if (Eluna* e = target->GetEluna())
+                preventDefault = e->OnAuraApplication(aurApp->GetBase(), aurEff, target, uint8(mode), false);
+#endif
     return preventDefault;
 }
 
@@ -2265,6 +2285,12 @@ bool Aura::CallScriptEffectPeriodicHandlers(AuraEffect const* aurEff, AuraApplic
         script->_FinishScriptCall();
     }
 
+#ifdef ELUNA
+    if (!preventDefault)
+        if (Unit* target = aurApp->GetTarget())
+            if (Eluna* e = target->GetEluna())
+                preventDefault = e->OnPeriodicTick(aurApp->GetBase(), aurEff, target);
+#endif
     return preventDefault;
 }
 
@@ -2279,6 +2305,11 @@ void Aura::CallScriptEffectUpdatePeriodicHandlers(AuraEffect* aurEff)
 
         script->_FinishScriptCall();
     }
+#ifdef ELUNA
+    if (Unit* caster = aurEff->GetCaster())
+        if (Eluna* e = caster->GetEluna())
+            e->OnPeriodicUpdate(aurEff->GetBase(), aurEff);
+#endif
 }
 
 void Aura::CallScriptEffectCalcAmountHandlers(AuraEffect const* aurEff, SpellEffectValue& amount, bool& canBeRecalculated)
@@ -2292,6 +2323,11 @@ void Aura::CallScriptEffectCalcAmountHandlers(AuraEffect const* aurEff, SpellEff
 
         script->_FinishScriptCall();
     }
+#ifdef ELUNA
+    if (Unit* caster = aurEff->GetCaster())
+        if (Eluna* e = caster->GetEluna())
+            e->OnAuraCalcAmount(aurEff->GetBase(), aurEff, amount, canBeRecalculated);
+#endif
 }
 
 void Aura::CallScriptEffectCalcPeriodicHandlers(AuraEffect const* aurEff, bool& isPeriodic, int32& amplitude)
@@ -2305,6 +2341,11 @@ void Aura::CallScriptEffectCalcPeriodicHandlers(AuraEffect const* aurEff, bool& 
 
         script->_FinishScriptCall();
     }
+#ifdef ELUNA
+    if (Unit* caster = aurEff->GetCaster())
+        if (Eluna* e = caster->GetEluna())
+            e->OnCalcPeriodic(aurEff->GetBase(), aurEff, isPeriodic, amplitude);
+#endif
 }
 
 void Aura::CallScriptEffectCalcSpellModHandlers(AuraEffect const* aurEff, SpellModifier*& spellMod)
@@ -2470,6 +2511,12 @@ bool Aura::CallScriptCheckProcHandlers(AuraApplication const* aurApp, ProcEventI
         script->_FinishScriptCall();
     }
 
+#ifdef ELUNA
+    if (Unit* caster = GetCaster())
+        if (Eluna* e = caster->GetEluna())
+            if (!e->OnAuraCanProc(aurApp->GetBase(), eventInfo))
+                result = false;
+#endif
     return result;
 }
 
@@ -2488,6 +2535,12 @@ bool Aura::CallScriptPrepareProcHandlers(AuraApplication const* aurApp, ProcEven
         script->_FinishScriptCall();
     }
 
+#ifdef ELUNA
+    if (Unit* caster = GetCaster())
+        if (Eluna* e = caster->GetEluna())
+            if (e->OnAuraProc(aurApp->GetBase(), eventInfo))
+                prepare = false;
+#endif
     return prepare;
 }
 

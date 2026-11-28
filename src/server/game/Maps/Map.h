@@ -46,6 +46,12 @@
 #include <unordered_set>
 
 class BaseEntity;
+#ifdef ELUNA
+#include "LuaValue.h"
+#include "ElunaMgr.h"
+class Eluna;
+#endif
+
 class Battleground;
 class BattlegroundMap;
 class BattlegroundScript;
@@ -765,6 +771,11 @@ class TC_GAME_API Map : public GridRefManager<NGridType>
         };
         void AddFarSpellCallback(std::function<void(Map*)>&& callback);
 
+#ifdef ELUNA
+        Eluna* GetEluna() const { return sElunaMgr->Get(_elunaInfo); }
+        LuaVal lua_data = LuaVal({});
+#endif
+
         void InitSpawnGroupState();
         void UpdateSpawnGroupConditions();
 
@@ -834,6 +845,9 @@ class TC_GAME_API Map : public GridRefManager<NGridType>
         std::unordered_set<BaseEntity*> _updateObjects;
 
         MPSCQueue<FarSpellCallback, &FarSpellCallback::QueueLink> _farSpellCallbacks;
+#ifdef ELUNA
+        ElunaInfo _elunaInfo;
+#endif
 
         /*********************************************************/
         /***                   Phasing                         ***/

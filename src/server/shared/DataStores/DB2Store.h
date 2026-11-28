@@ -21,6 +21,7 @@
 #include "Common.h"
 #include "Errors.h"
 #include "DBStorageIterator.h"
+#include <algorithm>
 #include <vector>
 
 class ByteBuffer;
@@ -85,6 +86,25 @@ public:
         ASSERT(record != nullptr, "LookupEntry(%u)", id);
         return record;
     }
+
+#ifdef ELUNA
+    // Used by Eluna to register custom records at runtime (e.g. AddTaxiPath).
+    // Records are not owned by the store, so the caller's allocation is intentionally kept alive.
+    void SetEntry(uint32 id, T* t)
+    {
+        if (id >= _indexTableSize)
+        {
+            uint32 newSize = id + 1;
+            char** newTable = new char*[newSize]();
+            if (_indexTable)
+                std::copy_n(_indexTable, _indexTableSize, newTable);
+            delete[] _indexTable;
+            _indexTable = newTable;
+            _indexTableSize = newSize;
+        }
+        _indexTable[id] = reinterpret_cast<char*>(t);
+    }
+#endif
 
     iterator begin() const { return iterator(reinterpret_cast<T const* const*>(_indexTable), _indexTableSize, _minId); }
     iterator end() const { return iterator(reinterpret_cast<T const* const*>(_indexTable), _indexTableSize, _indexTableSize); }
