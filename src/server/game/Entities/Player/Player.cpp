@@ -376,6 +376,12 @@ Player::~Player()
     sWorld->DecreasePlayerCount();
 }
 
+void Player::InitializeEmptySocial()
+{
+    // SocialMgr::LoadFromDB tolerates a null result and returns a valid empty PlayerSocial.
+    m_social = sSocialMgr->LoadFromDB(PreparedQueryResult(), GetGUID());
+}
+
 void Player::CleanupsBeforeDelete(bool finalCleanup)
 {
     TradeCancel(false);

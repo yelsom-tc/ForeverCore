@@ -1272,6 +1272,9 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         int64 GetBarberShopCost(Trinity::IteratorPair<UF::ChrCustomizationChoice const*> newCustomizations) const;
 
         PlayerSocial* GetSocial() const { return m_social; }
+        // Custom (companion pbots): assign a valid EMPTY social for socket-less bot players that
+        // never run the LoadFromDB login pipeline. See scripts/Custom/Bots/pbot_mgr.cpp.
+        void InitializeEmptySocial();
         void RemoveSocial();
 
         PlayerTaxi m_taxi;
