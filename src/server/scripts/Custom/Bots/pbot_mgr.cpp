@@ -150,7 +150,7 @@ namespace
         {
             ++g_accountProbe;
             std::string uname = std::string(PBOT_ACCOUNT_PREFIX) + std::to_string(g_accountProbe);
-            if (uname.size() > MAX_ACCOUNT_STR)
+            if (uname.size() > MAX_ACCOUNT_STR[0])
                 return 0; // username space exhausted for this scheme
 
             if (AccountMgr::GetId(uname) != 0)

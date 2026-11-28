@@ -424,8 +424,7 @@ bool PbotBG::TickQueue(Player* bot)
         if (!ginfo.IsInvitedToBGInstanceGUID)
             continue;   // still waiting for a match
 
-        BattlegroundTypeId const bgTypeId = BattlegroundTypeId(queueId.BattlemasterListId);
-        Battleground* bg = sBattlegroundMgr->GetBattleground(ginfo.IsInvitedToBGInstanceGUID, bgTypeId);
+        Battleground* bg = sBattlegroundMgr->GetBattleground(ginfo.IsInvitedToBGInstanceGUID, queueId);
         if (!bg)
             continue;
 
