@@ -4142,6 +4142,24 @@ Eluna.ReloadSecurityLevel = 3
 ###################################################################################################
 
 ###################################################################################################
+#  COMPANION BOTS (wow-midnight-server)
+#
+#   Pbot.WorldPopulation
+#       Description: Autonomous world bots spawned at startup (in staged batches).
+#       Default:     0 - (disabled)
+#
+#   Pbot.WorldPopulationMaps
+#       Description: How many different maps the population may spread across.
+#                    This is the memory dial: each map the bots occupy stays loaded.
+#       Default:     5
+
+Pbot.WorldPopulation = 0
+Pbot.WorldPopulationMaps = 5
+
+#
+###################################################################################################
+
+###################################################################################################
 # LOGGING SYSTEM SETTINGS
 #
 #  Appender config values: Given an appender "name"
@@ -4240,6 +4258,7 @@ Logger.sql.sql=5,Console DBErrors
 Logger.sql.updates=3,Console Server
 Logger.mmaps=3,Server
 Logger.eluna=1,Console Eluna
+Logger.scripts.bots=3,Console Server
 
 #Logger.addon=3,Console Server
 #Logger.ahbot=3,Console Server
