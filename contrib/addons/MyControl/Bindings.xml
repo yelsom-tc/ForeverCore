@@ -1,0 +1,20 @@
+<Bindings>
+    <Binding name="MYCTRL_FURY" header="MYCTRL" category="ADDONS">
+        MyControl_Toggle("fury")
+    </Binding>
+    <Binding name="MYCTRL_AOE" category="ADDONS">
+        MyControl_Toggle("aoe")
+    </Binding>
+    <Binding name="MYCTRL_BUFFS" category="ADDONS">
+        MyControl_Toggle("buffs")
+    </Binding>
+    <Binding name="MYCTRL_CONS" category="ADDONS">
+        MyControl_Toggle("cons")
+    </Binding>
+    <Binding name="MYCTRL_ALL" category="ADDONS">
+        MyControl_Toggle("all")
+    </Binding>
+    <Binding name="MYCTRL_PANEL" category="ADDONS">
+        MyControl_Toggle("panel")
+    </Binding>
+</Bindings>
