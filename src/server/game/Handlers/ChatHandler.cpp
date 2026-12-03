@@ -581,6 +581,45 @@ void WorldSession::HandleChatAddonMessage(ChatMsg type, std::string prefix, std:
     if (text.length() > 255)
         return;
 
+#ifdef ELUNA
+    if (Eluna* e = sWorld->GetEluna())
+    {
+        Player* elunaReceiver = nullptr;
+        Guild* elunaGuild = nullptr;
+        Group* elunaGroup = nullptr;
+        switch (type)
+        {
+            case CHAT_MSG_GUILD:
+            case CHAT_MSG_OFFICER:
+                if (sender->GetGuildId())
+                    elunaGuild = sGuildMgr->GetGuildById(sender->GetGuildId());
+                break;
+            case CHAT_MSG_WHISPER:
+                if (targetGuid && !targetGuid->IsEmpty())
+                    elunaReceiver = ObjectAccessor::FindConnectedPlayer(*targetGuid);
+                else
+                {
+                    ExtendedPlayerName extName = ExtractExtendedPlayerName(target);
+                    if (normalizePlayerName(extName.Name))
+                        elunaReceiver = ObjectAccessor::FindConnectedPlayerByName(extName.Name);
+                }
+                break;
+            case CHAT_MSG_PARTY:
+            case CHAT_MSG_RAID:
+            case CHAT_MSG_INSTANCE_CHAT:
+                elunaGroup = sender->GetGroup();
+                break;
+            default:
+                break;
+        }
+
+        // Eluna expects "prefix<TAB>message"
+        std::string elunaMsg = prefix + '\t' + text;
+        if (!e->OnAddonMessage(sender, type, elunaMsg, elunaReceiver, elunaGuild, elunaGroup, nullptr))
+            return;
+    }
+#endif
+
     switch (type)
     {
         case CHAT_MSG_GUILD:
