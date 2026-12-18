@@ -50,6 +50,7 @@
 #include "PhasingHandler.h"
 #include "PoolMgr.h"
 #include "QueryPackets.h"
+#include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuras.h"
 #include "SpellInfo.h"
@@ -462,6 +463,9 @@ public:
             passenger->m_movementInfo.transport.guid = GetTransportGUID();
             passenger->m_movementInfo.transport.pos = offset;
             TC_LOG_DEBUG("entities.transport", "Object {} boarded transport {}.", passenger->GetName(), _owner.GetName());
+
+            if (Player* plr = passenger->ToPlayer())
+                BoardOwnersCompanions(plr);
         }
     }
 
@@ -474,10 +478,43 @@ public:
             TC_LOG_DEBUG("entities.transport", "Object {} removed from transport {}.", passenger->GetName(), _owner.GetName());
 
             if (Player* plr = passenger->ToPlayer())
+            {
                 plr->SetFallInformation(0, plr->GetPositionZ());
+                LeaveWithOwner(plr);
+            }
         }
 
         return this;
+    }
+
+    // Classic 1.60: an owner's pet, guardians and minions next to it ride the elevator with it (Thunder Bluff's Mesa Elevators), as
+    // Transport::BoardOwnersCompanions does for ships. Only the player was a passenger, so the pet kept following its owner's
+    // position in the world's frame and walked up through the air beside the lift (player report, 10 Dec). The reach is shorter
+    // than on a ship's pier: only a companion on the same floor next to its owner, so one left elsewhere is not lifted.
+    void BoardOwnersCompanions(Player* owner)
+    {
+        static constexpr float BoardingReach = 10.0f;
+        static constexpr float BoardingHeight = 3.0f;
+
+        for (Unit* controlled : owner->m_Controlled)
+        {
+            Creature* companion = controlled->ToCreature();
+            if (!companion || !companion->IsInWorld() || companion->GetMap() != _owner.GetMap() || companion->GetTransport()
+                || companion->GetVehicle() || companion->IsTotem() || companion->IsCharmed() || companion->GetOwnerGUID() != owner->GetGUID()
+                || !companion->IsWithinDist2d(owner, BoardingReach) || std::fabs(companion->GetPositionZ() - owner->GetPositionZ()) > BoardingHeight)
+                continue;
+
+            AddPassenger(companion, GetPositionOffsetTo(companion->GetPosition()));
+        }
+    }
+
+    // The same companions step off with their owner.
+    void LeaveWithOwner(Player* owner)
+    {
+        for (Unit* controlled : owner->m_Controlled)
+            if (Creature* companion = controlled->ToCreature())
+                if (companion->GetTransport() == this && companion->GetOwnerGUID() == owner->GetGUID())
+                    RemovePassenger(companion);
     }
 
     Position GetPositionWithOffset(Position const& offset) const override
@@ -975,6 +1012,7 @@ void GameObject::AddToWorld()
         EnableCollision(toggledState);
         WorldObject::AddToWorld();
 
+        sScriptMgr->OnGameObjectAddWorld(this);
 #ifdef ELUNA
         if (Eluna* e = GetEluna())
         {
@@ -1013,6 +1051,10 @@ void GameObject::RemoveFromWorld()
         if (m_spawnId)
             Trinity::Containers::MultimapErasePair(GetMap()->GetGameObjectBySpawnIdStore(), m_spawnId, this);
         GetMap()->GetObjectsStore().Remove<GameObject>(this);
+
+        // Last, after WorldObject::RemoveFromWorld cleared IsInWorld(). Do not despawn, delete or remove this
+        // gameobject from the hook. Never keep the pointer for later: defer by GUID and look it up again next update.
+        sScriptMgr->OnGameObjectRemoveWorld(this);
     }
 }
 
@@ -1791,7 +1833,14 @@ void GameObject::Update(uint32 diff)
             }
 
             if (!m_respawnDelayTime)
+            {
+                // A consumable chest a script summoned with no despawn time (Archaedas' Ancient Treasure in Uldaman) is used up once
+                // looted. Left in the world it went straight from not ready back to ready with fresh loot (no restock timer), so it
+                // could be looted again and again (Discord, Gefest666)
+                if (GetGoType() == GAMEOBJECT_TYPE_CHEST && GetGOInfo()->IsDespawnAtAction() && !m_spawnedByDefault && !m_spawnId)
+                    Delete();
                 return;
+            }
 
             if (!m_spawnedByDefault)
             {
@@ -2423,6 +2472,12 @@ bool GameObject::ActivateToQuest(Player const* target) const
     {
         case GAMEOBJECT_TYPE_QUESTGIVER:
         {
+            // A quest giver object with its own gossip can always be clicked, as on live: the Un'Goro Crystal Pylons
+            // (164955-164957) offer "Examine the pylon" to players on The Northern/Eastern/Western Pylon (4285/4287/4288),
+            // quests they do not give or end. Gated on quest status only, they could be clicked in GM mode only.
+            if (GetGOInfo()->questgiver.gossipID)
+                return true;
+
             if ((target->GetQuestDialogStatus(this) & ~QuestGiverStatusFutureMask) != QuestGiverStatus::None)
                 return true;
             break;
@@ -2559,10 +2614,17 @@ void GameObject::ActivateObject(GameObjectActions action, int32 param, WorldObje
         case GameObjectActions::Open:
             if (unitCaster)
                 Use(unitCaster);
+            // A gameobject's own script (a lever, a lock, a torch) opening a door or button has no unit to "use" it with, and the
+            // open was dropped: the Shadowfang Keep cell levers, the Blackrock Depths Shadowforge Lock and every other ported lever
+            // script did nothing. A door or button needs no user to open (Use() calls the same thing for them).
+            else if (GetGoType() == GAMEOBJECT_TYPE_DOOR || GetGoType() == GAMEOBJECT_TYPE_BUTTON)
+                UseDoorOrButton(0, false, nullptr);
             break;
         case GameObjectActions::OpenAndUnlock:
             if (unitCaster)
                 UseDoorOrButton(0, false, unitCaster);
+            else if (GetGoType() == GAMEOBJECT_TYPE_DOOR || GetGoType() == GAMEOBJECT_TYPE_BUTTON)
+                UseDoorOrButton(0, false, nullptr);
             RemoveFlag(GO_FLAG_LOCKED);
             break;
         case GameObjectActions::Close:
@@ -2736,16 +2798,32 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
                 return;
 #endif
         if (AI()->OnGossipHello(playerUser))
+        {
+            // the AI handled the use: tell the scripts, also when the AI removed the gameobject as part of that use
+            sScriptMgr->OnGameObjectUse(this, playerUser);
+            return;
+        }
+
+        // the AI did not handle the use, but it may have removed the gameobject: a removed one takes no further use
+        if (!IsInWorld())
             return;
     }
 
     // If cooldown data present in template
     if (uint32 cooldown = GetGOInfo()->GetCooldown())
     {
-        if (m_cooldownTime > GameTime::GetGameTime())
+        if (m_cooldownTime > GameTime::GetGameTimeMS())
             return;
 
         m_cooldownTime = GameTime::GetGameTimeMS() + cooldown * IN_MILLISECONDS;
+    }
+
+    // the use passed the checks above: tell the scripts, and stop if a script removed the gameobject
+    if (Player* usingPlayer = user->ToPlayer())
+    {
+        sScriptMgr->OnGameObjectUse(this, usingPlayer);
+        if (!IsInWorld())
+            return;
     }
 
     switch (GetGoType())
@@ -4837,6 +4915,15 @@ void GameObject::CreateModel()
         {
             case GAMEOBJECT_TYPE_DOOR:
                 m_model->DisableLosBlocking(GetGOInfo()->door.NotLOSBlocking);
+                break;
+            case GAMEOBJECT_TYPE_SPELL_FOCUS:
+                // WoW Forever: displays 327 and 2770 are the client's invisible marker models (the same small box, used by hidden
+                // spell foci, traps and triggers). A player cannot see such a spell focus and stands inside it to cast, so its box
+                // must not block line of sight. On dev the Mor Grayhoof and Isalien brazier spells (27184, 27190), cast from inside
+                // the 181046/181052 and 181047/181094 markers, failed line of sight to their trigger only through these boxes
+                // ("objects only" LOS no, map LOS yes), so the boss never came. Visible spell foci (anvils, forges, ...) still block.
+                if (GetGOInfo()->displayId == 327 || GetGOInfo()->displayId == 2770)
+                    m_model->DisableLosBlocking(true);
                 break;
             case GAMEOBJECT_TYPE_DESTRUCTIBLE_BUILDING:
             case GAMEOBJECT_TYPE_TRAPDOOR:

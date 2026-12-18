@@ -31,6 +31,7 @@
 #include "Player.h"
 #include "Random.h"
 #include "DB2Stores.h"
+#include "GameTime.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
 #include "SpellHistory.h"
@@ -39,6 +40,7 @@
 #include "SpellScript.h"
 #include "Unit.h"
 #include "World.h"
+#include <algorithm>
 #include <cmath>
 
 enum ClassicMageTalentSpells
@@ -64,6 +66,7 @@ enum ClassicMageTalentSpells
     SPELL_MAGE_FRIGID_POWER                 = 1326891,  // 70630: Frost damage buff that Ice Barrier grants for its duration
     SPELL_MAGE_WINTERS_CHILL_TALENT         = 11180,    // effect 1: proc chance
     SPELL_MAGE_WINTERS_CHILL                = 12579,    // 70630 effect 1: % spell power for the caster's next Cone of Cold, per stack
+    SPELL_MAGE_MISSILE_BARRAGE_BUFF         = 400589,   // 70707: next Arcane Missiles faster, -100% mana cost, 1 charge
     SPELL_MAGE_ARCANE_BLAST_BUFF            = 400573    // 70707: % of Intellect as spell damage and +100% Arcane Blast cost per stack, 4 stacks, 18 s
 };
 
@@ -77,7 +80,7 @@ enum ClassicShamanTalentSpells
     SPELL_SHAMAN_LIGHTNING_BOLT_MAELSTROM   = 1291078,  // lets Lightning Bolt hits activate Maelstrom Weapon (effect 0: chance)
     SPELL_SHAMAN_EARTHBOUND_TALENT          = 1222988,
     SPELL_SHAMAN_EARTHBOUND_ROOT            = 1238289,
-    SPELL_SHAMAN_IMPROVED_STORMSTRIKE       = 1223031,  // effect 0: buff chance, effect 2: cooldown reset chance
+    SPELL_SHAMAN_IMPROVED_STORMSTRIKE       = 1223031,  // effect 0: buff chance, effect 1: cooldown reset chance
     SPELL_SHAMAN_IMPROVED_STORMSTRIKE_BUFF  = 1238931,  // 50% mana regeneration while casting, 15 s
     SPELL_SHAMAN_STORMSTRIKE                = 17364,
     SPELL_SHAMAN_ANCESTRAL_GUIDANCE_HEAL    = 409333,
@@ -575,19 +578,171 @@ class classic_spell_mage_master_of_elements : public AuraScript
     }
 };
 
+// 5143, 5144, 5145, 8416, 8417, 10211, 10212, 25345 - the Arcane Missiles channels
+static bool IsArcaneMissilesChannel(uint32 spellId)
+{
+    switch (spellId)
+    {
+        case 5143: case 5144: case 5145: case 8416: case 8417: case 10211: case 10212: case 25345:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// WoW Forever hotfix of 9 Nov 2026: "Arcane Concentration's activation chance now correctly splits across the cast and every bolt (was
+// granting 10% on cast and per bolt)". The channel start and each missile roll an equal share, 1 / (missiles + 1): a sixth each on a five
+// missile channel (wowsims/forever, MIT, docs/evidence EV-0098). The missile count is the channel row's duration over its missile period.
+static float ArcaneMissilesRollShare(SpellInfo const* channel)
+{
+    int32 const duration = channel->GetMaxDuration();
+    for (SpellEffectInfo const& effect : channel->GetEffects())
+        if (effect.IsAura(SPELL_AURA_PERIODIC_TRIGGER_SPELL) && effect.ApplyAuraPeriod > 0 && duration > 0)
+            return 1.0f / float(duration / int32(effect.ApplyAuraPeriod) + 1);
+    return 1.0f;
+}
+
 // 11213 - Arcane Concentration: "Gives you a $s1% chance of entering a Clearcasting state after any damage spell hits a target." The client
 // spell is a proc trigger (Clearcasting 12536) with 100 as spell proc chance and the talent chance as the effect amount, so it entered
-// Clearcasting on every damage spell hit. The chance is rolled from the amount (spell_proc: harmful spell, damage, hit).
+// Clearcasting on every damage spell hit. The chance is rolled from the amount (spell_proc: harmful spell, damage, hit; the 1 s cooldown
+// is the client's). Arcane Missiles' missiles are triggered spells, so they never rolled it, and the channel start deals no damage, so a
+// channel never gave Clearcasting at all. Now each missile rolls its share of the chance (ArcaneMissilesRollShare) and the channel start
+// rolls its own in classic_spell_mage_arcane_missiles_concentration. The row lets triggered spells through (PROC_ATTR_TRIGGERED_CAN_PROC)
+// for the missiles; every other triggered spell is turned away here, as Aura::GetProcEffectMask did before. Credit: Everlake
+// (buildthehomelab, GPL-3) ported the hotfix first.
 class classic_spell_mage_arcane_concentration : public AuraScript
 {
-    bool CheckProc(AuraEffect const* aurEff, ProcEventInfo& /*eventInfo*/)
+    bool CheckProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
     {
-        return roll_chance(float(aurEff->GetAmount()));
+        float chance = float(aurEff->GetAmount());
+        if (Spell const* procSpell = eventInfo.GetProcSpell(); procSpell && procSpell->IsTriggered())
+        {
+            SpellInfo const* channel = procSpell->GetTriggeredByAuraSpell();
+            if (channel && IsArcaneMissilesChannel(channel->Id))
+                chance *= ArcaneMissilesRollShare(channel);
+            else if (!procSpell->GetSpellInfo()->HasAttribute(SPELL_ATTR3_NOT_A_PROC))
+                return false;
+        }
+
+        return roll_chance(chance);
     }
 
     void Register() override
     {
         DoCheckEffectProc += AuraCheckEffectProcFn(classic_spell_mage_arcane_concentration::CheckProc, EFFECT_0, SPELL_AURA_PROC_TRIGGER_SPELL);
+    }
+};
+
+// 12536 - Clearcasting: "the mana cost of your next damage spell is reduced by 100%". An Arcane Missiles that Missile Barrage (400589,
+// -100% Arcane Missiles mana cost) already makes free keeps Clearcasting up for the next spell (wowsims/forever, MIT, the arcane mage
+// model; Discord 12-06, dark_dancer). Both buffs are one-charge spell modifier procs on the cast (spell_proc rows 2026_10_21_42 and
+// 2026_11_12_17), so the cast used both up. The procs of one event are gathered before any charge drops, so Missile Barrage is still on
+// the mage here.
+class classic_spell_mage_clearcasting : public AuraScript
+{
+    bool CheckProc(ProcEventInfo& eventInfo)
+    {
+        Spell const* spell = eventInfo.GetProcSpell();
+        if (!spell)
+            return true;
+
+        Aura* missileBarrage = GetTarget()->GetAura(SPELL_MAGE_MISSILE_BARRAGE_BUFF);
+        return !missileBarrage || !spell->m_appliedMods.contains(missileBarrage);
+    }
+
+    void Register() override
+    {
+        DoCheckProc += AuraCheckProcFn(classic_spell_mage_clearcasting::CheckProc);
+    }
+};
+
+// 5143, 5144, 5145, 8416, 8417, 10211, 10212, 25345 - Arcane Missiles: the channel start rolls Arcane Concentration's share. The channel
+// deals no damage at its start, so the proc row never hears it; the roll is made here, after the cast spent any Clearcasting it found,
+// and it shares the talent's 1 s proc cooldown.
+class classic_spell_mage_arcane_missiles_concentration : public SpellScript
+{
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellEffect({ { SPELL_MAGE_ARCANE_CONCENTRATION, EFFECT_0 } });
+    }
+
+    void HandleAfterCast()
+    {
+        Unit* caster = GetCaster();
+        Aura* talent = caster->GetAura(SPELL_MAGE_ARCANE_CONCENTRATION);
+        AuraEffect* chance = talent ? talent->GetEffect(EFFECT_0) : nullptr;
+        if (!chance)
+            return;
+
+        uint32 const clearcasting = chance->GetSpellEffectInfo().TriggerSpell;
+        TimePoint const now = GameTime::Now();
+        if (!clearcasting || talent->IsProcOnCooldown(now))
+            return;
+
+        if (!roll_chance(float(chance->GetAmount()) * ArcaneMissilesRollShare(GetSpellInfo())))
+            return;
+
+        if (SpellProcEntry const* procEntry = sSpellMgr->GetSpellProcEntry(talent->GetSpellInfo()))
+            talent->AddProcCooldown(procEntry, now);
+
+        caster->CastSpell(caster, clearcasting, CastSpellExtraArgs(chance));
+    }
+
+    void Register() override
+    {
+        AfterCast += SpellCastFn(classic_spell_mage_arcane_missiles_concentration::HandleAfterCast);
+    }
+};
+
+// The share of a proc chance a spell keeps for its rank's level: all of it down to 12 levels under the caster, none from 32 levels
+// under, a straight line between (wowsims/forever, MIT, docs/evidence EV-0116, EV-0149). A spell with no level keeps it all.
+static float ClassicSpellLevelProcShare(Unit const* caster, SpellInfo const* spellInfo)
+{
+    if (!spellInfo->SpellLevel)
+        return 1.0f;
+    float const share = (float(spellInfo->SpellLevel) + 32.0f - float(caster->GetLevel())) / 20.0f;
+    return std::clamp(share, 0.0f, 1.0f);
+}
+
+// 10, 6141, 8427, 10185, 10186, 10187 - Blizzard: a cast rolls Arcane Concentration once as the channel starts, however many enemies
+// stand in the area, at the share of the talent's chance the rank keeps for its level; the ticks never roll it. Live logs, 11 November
+// to 1 December: 8.76% of rank 6 casts at 5 points, none of rank 1 at level 60; a server change at 1 December 01:00 UTC took away the
+// second roll a cast had (wowsims/forever, MIT, docs/evidence EV-0116). Our ticks deal their damage in classic_spell_ground_area_damage
+// with no proc event, so a Blizzard never gave Clearcasting before. The roll shares the talent's 1 s proc cooldown, like the Arcane
+// Missiles channel start.
+class classic_spell_mage_blizzard_concentration : public SpellScript
+{
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellEffect({ { SPELL_MAGE_ARCANE_CONCENTRATION, EFFECT_0 } });
+    }
+
+    void HandleAfterCast()
+    {
+        Unit* caster = GetCaster();
+        Aura* talent = caster->GetAura(SPELL_MAGE_ARCANE_CONCENTRATION);
+        AuraEffect* chance = talent ? talent->GetEffect(EFFECT_0) : nullptr;
+        if (!chance)
+            return;
+
+        uint32 const clearcasting = chance->GetSpellEffectInfo().TriggerSpell;
+        TimePoint const now = GameTime::Now();
+        if (!clearcasting || talent->IsProcOnCooldown(now))
+            return;
+
+        float const share = ClassicSpellLevelProcShare(caster, GetSpellInfo());
+        if (share <= 0.0f || !roll_chance(float(chance->GetAmount()) * share))
+            return;
+
+        if (SpellProcEntry const* procEntry = sSpellMgr->GetSpellProcEntry(talent->GetSpellInfo()))
+            talent->AddProcCooldown(procEntry, now);
+
+        caster->CastSpell(caster, clearcasting, CastSpellExtraArgs(chance));
+    }
+
+    void Register() override
+    {
+        AfterCast += SpellCastFn(classic_spell_mage_blizzard_concentration::HandleAfterCast);
     }
 };
 
@@ -1082,12 +1237,25 @@ class classic_spell_sha_maelstrom_weapon : public AuraScript
     }
 };
 
-// 408505 - Maelstrom Weapon (buff): "Maelstrom Ready!" (408501, no duration) ends with the stacks
+// 408505 - Maelstrom Weapon (buff): "Maelstrom Ready!" (408501, no duration) ends with the stacks.
+// 7 Dec 2026 hotfixes (live push 114623): the buff's effect 2 raises Lightning Bolt's damage per stack, 15% in the record, while the
+// talent says "increase its damage by $s5%", its effect 4, 3/6/9/12/15% by rank (trait curve 129216). The talent's rank decides the
+// buff's amount, as for the other talents whose buff carries a fixed number.
 class classic_spell_sha_maelstrom_weapon_buff : public AuraScript
 {
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
         return ValidateSpellInfo({ SPELL_SHAMAN_MAELSTROM_READY });
+    }
+
+    void CalcLightningBoltDamage(AuraEffect const* /*aurEff*/, SpellEffectValue& amount, bool& /*canBeRecalculated*/)
+    {
+        Unit* shaman = GetCaster();
+        if (!shaman)
+            return;
+
+        if (AuraEffect const* rank = shaman->GetAuraEffect(SPELL_SHAMAN_MAELSTROM_WEAPON_TALENT, EFFECT_4))
+            amount = rank->GetAmount();
     }
 
     void HandleRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
@@ -1097,6 +1265,7 @@ class classic_spell_sha_maelstrom_weapon_buff : public AuraScript
 
     void Register() override
     {
+        DoEffectCalcAmount += AuraEffectCalcAmountFn(classic_spell_sha_maelstrom_weapon_buff::CalcLightningBoltDamage, EFFECT_2, SPELL_AURA_ADD_PCT_MODIFIER);
         AfterEffectRemove += AuraEffectRemoveFn(classic_spell_sha_maelstrom_weapon_buff::HandleRemove, EFFECT_0, SPELL_AURA_ADD_PCT_MODIFIER, AURA_EFFECT_HANDLE_REAL);
     }
 };
@@ -1167,7 +1336,9 @@ class classic_spell_sha_stormstrike : public SpellScript
 };
 
 // 1223031 - Improved Stormstrike (proc part): "Stormstrike's cooldown has a 20% chance to reset each time you Dodge or Parry."
-// (spell_proc: taken melee, dodge or parry; talent effect 2 = chance)
+// (spell_proc: taken melee, dodge or parry). The chance is effect 1: effects 0 and 1 are the tooltip's two chances, both raised by the
+// talent rank (TraitDefinitionEffectPoints 134203: 50 at rank 1, 100 at rank 2), while effect 2 stays 20 at every rank. Reading
+// effect 2 left the reset at 20% at full rank instead of 100% (Discord, tommytakker 12-02).
 class classic_spell_sha_improved_stormstrike : public AuraScript
 {
     bool Validate(SpellInfo const* /*spellInfo*/) override
@@ -1196,8 +1367,8 @@ class classic_spell_sha_improved_stormstrike : public AuraScript
     {
         DoCheckProc += AuraCheckProcFn(classic_spell_sha_improved_stormstrike::CheckProc);
         OnEffectProc += AuraEffectProcFn(classic_spell_sha_improved_stormstrike::PreventProc, EFFECT_0, SPELL_AURA_DUMMY);
-        OnEffectProc += AuraEffectProcFn(classic_spell_sha_improved_stormstrike::PreventProc, EFFECT_1, SPELL_AURA_DUMMY);
-        OnEffectProc += AuraEffectProcFn(classic_spell_sha_improved_stormstrike::HandleProc, EFFECT_2, SPELL_AURA_DUMMY);
+        OnEffectProc += AuraEffectProcFn(classic_spell_sha_improved_stormstrike::HandleProc, EFFECT_1, SPELL_AURA_DUMMY);
+        OnEffectProc += AuraEffectProcFn(classic_spell_sha_improved_stormstrike::PreventProc, EFFECT_2, SPELL_AURA_DUMMY);
     }
 };
 
@@ -1361,6 +1532,8 @@ class classic_spell_sha_chain_heal_riptide : public SpellScript
 // TARGET_DEST_DEST + enemies 10 yd) at its position for the shaman.
 class classic_spell_sha_fire_nova : public SpellScript
 {
+    static constexpr int32 ITEM_FIRE_TOTEM = 5176;
+
     static uint32 GetDamageSpell(uint32 spellId)
     {
         switch (spellId)
@@ -1392,7 +1565,19 @@ class classic_spell_sha_fire_nova : public SpellScript
 
     SpellCastResult CheckCast()
     {
-        return GetFireTotem(GetCaster()) ? SPELL_CAST_OK : SPELL_FAILED_TOTEMS;
+        if (GetFireTotem(GetCaster()))
+            return SPELL_CAST_OK;
+
+        // The client prints SPELL_FAILED_TOTEMS as "Requires %s" filled with the item in FailedArg1. These spells carry no totem item
+        // of their own (the core fills the argument from SpellInfo::Totem), so the player saw a bare "Requires %s" (Discord 11-22).
+        // Name the Fire Totem item, which every fire totem needs: "Requires Fire Totem", in the client's own language.
+        if (Player const* player = GetCaster()->ToPlayer())
+        {
+            int32 fireTotemItem = ITEM_FIRE_TOTEM;
+            Spell::SendCastResult(player, GetSpellInfo(), GetSpell()->m_SpellVisual, GetSpell()->m_castId, SPELL_FAILED_TOTEMS,
+                SPELL_CUSTOM_ERROR_NONE, &fireTotemItem);
+        }
+        return SPELL_FAILED_DONT_REPORT;
     }
 
     void HandleDummy(SpellEffIndex /*effIndex*/)
@@ -1654,6 +1839,7 @@ void AddSC_classic_talents_mage_shaman()
     RegisterSpellScript(classic_spell_mage_master_of_elements);
     RegisterSpellScript(classic_spell_mage_magic_absorption);
     RegisterSpellScript(classic_spell_mage_arcane_concentration);
+    RegisterSpellScript(classic_spell_mage_clearcasting);
     RegisterSpellScript(classic_spell_mage_frostbite);
     RegisterSpellAndAuraScriptPair(classic_spell_mage_fire_power, classic_spell_mage_fire_power_aura);
     RegisterSpellScript(classic_spell_mage_arcane_wrath);
@@ -1663,6 +1849,8 @@ void AddSC_classic_talents_mage_shaman()
     RegisterSpellScript(classic_spell_mage_arcane_blast);
     RegisterSpellScript(classic_spell_mage_missile_barrage);
     RegisterSpellScript(classic_spell_mage_arcane_missiles_barrage);
+    RegisterSpellScript(classic_spell_mage_arcane_missiles_concentration);
+    RegisterSpellScript(classic_spell_mage_blizzard_concentration);
 
     // Shaman
     RegisterSpellScript(classic_spell_sha_flurry);

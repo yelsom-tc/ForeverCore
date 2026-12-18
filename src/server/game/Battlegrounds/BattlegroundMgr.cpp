@@ -55,7 +55,7 @@ uint16 BattlegroundTemplate::GetMinPlayersPerTeam() const
     {
         // Read once: this runs on every queue check. Changing it needs a restart.
         static uint32 const configured = uint32(std::max(0, sConfigMgr->GetIntDefault("Playerbot.Bg.Av.MinPlayersPerTeam", 0)));
-        if (configured > 0 && configured < BattlemasterEntry->MinPlayers)
+        if (configured > 0 && int32(configured) < BattlemasterEntry->MinPlayers)
             return uint16(configured);
     }
     return BattlemasterEntry->MinPlayers;
@@ -203,7 +203,7 @@ void BattlegroundMgr::BuildBattlegroundStatusNeedConfirmation(WorldPackets::Batt
     BuildBattlegroundStatusHeader(&battlefieldStatus->Hdr, player, ticketId, joinTime, queueId);
     battlefieldStatus->Mapid = bg->GetMapId();
     battlefieldStatus->Timeout = timeout;
-    battlefieldStatus->Role = 0;
+    battlefieldStatus->Role = Battleground::GetLfgRole(player->GetPrimarySpecializationEntry());
 }
 
 void BattlegroundMgr::BuildBattlegroundStatusActive(WorldPackets::Battleground::BattlefieldStatusActive* battlefieldStatus, Battleground const* bg, Player const* player, uint32 ticketId, uint32 joinTime, BattlegroundQueueTypeId queueId)

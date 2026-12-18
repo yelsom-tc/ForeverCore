@@ -17,6 +17,7 @@
 
 #include "SpellInfo.h"
 #include "Battleground.h"
+#include "Config.h"
 #include "Containers.h"
 #include "Corpse.h"
 #include "DB2Stores.h"
@@ -427,6 +428,7 @@ std::array<SpellImplicitTargetInfo::StaticData, TOTAL_SPELL_TARGETS> SpellImplic
     {TARGET_OBJECT_TYPE_UNIT, TARGET_REFERENCE_TYPE_CASTER, TARGET_SELECT_CATEGORY_DEFAULT, TARGET_CHECK_DEFAULT,  TARGET_DIR_NONE},        // 150 TARGET_UNIT_OWN_CRITTER
     {TARGET_OBJECT_TYPE_UNIT, TARGET_REFERENCE_TYPE_CASTER, TARGET_SELECT_CATEGORY_AREA,    TARGET_CHECK_ENEMY,    TARGET_DIR_NONE},        // 151
     {TARGET_OBJECT_TYPE_NONE, TARGET_REFERENCE_TYPE_NONE,   TARGET_SELECT_CATEGORY_NYI,     TARGET_CHECK_DEFAULT,  TARGET_DIR_NONE},        // 152
+    {TARGET_OBJECT_TYPE_UNIT, TARGET_REFERENCE_TYPE_TARGET, TARGET_SELECT_CATEGORY_AREA,    TARGET_CHECK_RAID_CLASS, TARGET_DIR_NONE},      // 153 TARGET_UNIT_TARGET_AREA_RAID_CLASS_2 (as 61)
 } };
 
 SpellEffectInfo::SpellEffectInfo(): _spellInfo(nullptr), EffectIndex(EFFECT_0), Effect(SPELL_EFFECT_NONE), ApplyAuraName(AuraType(0)), ApplyAuraPeriod(0),
@@ -2263,11 +2265,12 @@ bool SpellInfo::IsAuraExclusiveBySpecificWith(SpellInfo const* spellInfo) const
         case SPELL_SPECIFIC_MAGE_POLYMORPH:
         case SPELL_SPECIFIC_PRESENCE:
         case SPELL_SPECIFIC_CHARM:
-        case SPELL_SPECIFIC_SCROLL:
+        // Classic 1.60 (WoW Forever): scrolls of different stats stack; each stat counts its strongest scroll, elixir or raid
+        // buff through spell group 1400920 (sql 2026_11_28_20), so SPELL_SPECIFIC_SCROLL is no longer exclusive here
         case SPELL_SPECIFIC_WARRIOR_ENRAGE:
         case SPELL_SPECIFIC_MAGE_ARCANE_BRILLANCE:
         case SPELL_SPECIFIC_PRIEST_DIVINE_SPIRIT:
-        case SPELL_SPECIFIC_TRACKER: // Classic: one form of tracking at a time (Find Herbs and Find Minerals included)
+        case SPELL_SPECIFIC_TRACKER: // Forever: one tracker at a time; the dwarf racial Find Treasure stacks on top
             return spellSpec1 == spellSpec2;
         case SPELL_SPECIFIC_FOOD:
             return spellSpec2 == SPELL_SPECIFIC_FOOD
@@ -2556,9 +2559,18 @@ SpellCastResult SpellInfo::CheckTarget(WorldObject const* caster, WorldObject co
     // creature/player specific target checks
     if (unitTarget)
     {
-        // spells cannot be cast if target has a pet in combat either
-        if (HasAttribute(SPELL_ATTR1_ONLY_PEACEFUL_TARGETS) && (unitTarget->IsInCombat() || unitTarget->HasUnitFlag(UNIT_FLAG_PET_IN_COMBAT)))
-            return SPELL_FAILED_TARGET_AFFECTING_COMBAT;
+        // spells cannot be cast if target has a pet in combat either. Ask the pets themselves: UNIT_FLAG_PET_IN_COMBAT is set at
+        // every combat start and only cleared through a master (CombatManager::UpdateOwnerCombatState), so a creature with no
+        // master keeps it after its first fight, and Sap then failed on a mob back at rest (after a Vanish, say).
+        if (HasAttribute(SPELL_ATTR1_ONLY_PEACEFUL_TARGETS))
+        {
+            if (unitTarget->IsInCombat())
+                return SPELL_FAILED_TARGET_AFFECTING_COMBAT;
+
+            for (Unit const* controlled : unitTarget->m_Controlled)
+                if (controlled->IsInCombat())
+                    return SPELL_FAILED_TARGET_AFFECTING_COMBAT;
+        }
 
         // only spells with SPELL_ATTR3_ONLY_TARGET_GHOSTS can target ghosts
         if (HasAttribute(SPELL_ATTR3_ONLY_ON_GHOSTS) != unitTarget->HasAuraType(SPELL_AURA_GHOST))
@@ -2715,8 +2727,9 @@ SpellCastResult SpellInfo::CheckTarget(WorldObject const* caster, WorldObject co
     if (HasAttribute(SPELL_ATTR8_ENFORCE_IN_COMBAT_RESSURECTION_LIMIT) && sWorld->getBoolConfig(CONFIG_INSTANCE_COMBAT_RES_LIMIT))
         if (Map* map = caster->GetMap())
             if (InstanceMap* iMap = map->ToInstanceMap())
+                // the charge pool lives on the instance script; without one there is nothing to enforce
                 if (InstanceScript* instance = iMap->GetInstanceScript())
-                    if (instance->GetCombatResurrectionCharges() == 0 && instance->IsEncounterInProgress())
+                    if (instance->GetCombatResurrectionCharges() == 0 && iMap->IsEncounterInProgress())
                         return SPELL_FAILED_TARGET_CANNOT_BE_RESURRECTED;
 
     return SPELL_CAST_OK;
@@ -3243,8 +3256,16 @@ void SpellInfo::_LoadSpellSpecific()
                         if (Id == 30645) // Gas Cloud Tracking
                             return SPELL_SPECIFIC_NORMAL;
                         [[fallthrough]];
-                    case SPELL_AURA_TRACK_RESOURCES:
                     case SPELL_AURA_TRACK_STEALTHED:
+                        return SPELL_SPECIFIC_TRACKER;
+                    case SPELL_AURA_TRACK_RESOURCES:
+                        // Classic.StackResourceTracking = 1: Find Herbs, Find Minerals and Find Treasure stay on together, and alongside
+                        // one creature tracking, instead of Classic's one tracker at a time. Needs a restart.
+                        if (sConfigMgr->GetBoolDefault("Classic.StackResourceTracking", false))
+                            return SPELL_SPECIFIC_NORMAL;
+                        // Forever: one tracker at a time; the dwarf racial Find Treasure (misc 6) stacks on top
+                        if (effect.MiscValue == 6)
+                            return SPELL_SPECIFIC_NORMAL;
                         return SPELL_SPECIFIC_TRACKER;
                     default:
                         break;
@@ -4435,11 +4456,14 @@ Optional<SpellPowerCost> SpellInfo::CalcPowerCost(SpellPowerEntry const* power, 
             switch (power->PowerType)
             {
                 // health as power used
+                // Classic 1.60: a percent health cost is taken from base health, the number the tooltip shows ("25% of base
+                // health", Reckless Swings 1329555; Bloodrage 2687 20%). Max health made gear stamina raise the cost two to
+                // three times (ForeverCore#411; Everlake core 7344d4b, GPL-3.0). The mana branch below already uses base mana.
                 case POWER_HEALTH:
                     if (G3D::fuzzyEq(power->PowerCostPct, 0.0f))
-                        powerCost += int32(CalculatePct(unitCaster->GetMaxHealth(), power->PowerCostMaxPct));
+                        powerCost += int32(CalculatePct(unitCaster->GetCreateHealth(), power->PowerCostMaxPct));
                     else
-                        powerCost += int32(CalculatePct(unitCaster->GetMaxHealth(), power->PowerCostPct));
+                        powerCost += int32(CalculatePct(unitCaster->GetCreateHealth(), power->PowerCostPct));
                     break;
                 case POWER_MANA:
                     powerCost += int32(CalculatePct(unitCaster->GetCreateMana(), power->PowerCostPct));
@@ -4470,8 +4494,8 @@ Optional<SpellPowerCost> SpellInfo::CalcPowerCost(SpellPowerEntry const* power, 
             switch (power->PowerType)
             {
                 // health as power used
-                case POWER_HEALTH:
-                    powerCost += int32(CalculatePct(unitCaster->GetMaxHealth(), power->OptionalCostPct));
+                case POWER_HEALTH: // base health, as above
+                    powerCost += int32(CalculatePct(unitCaster->GetCreateHealth(), power->OptionalCostPct));
                     break;
                 case POWER_MANA:
                     powerCost += int32(CalculatePct(unitCaster->GetCreateMana(), power->OptionalCostPct));
@@ -5091,6 +5115,9 @@ bool _isPositiveEffectImpl(SpellInfo const* spellInfo, SpellEffectInfo const& ef
             {
                 case SPELL_AURA_MOD_STEALTH:
                 case SPELL_AURA_MOD_UNATTACKABLE:
+                // a mount is a buff as a whole: the Spectral Pack mount 1321233 force-casts 1323493 (script effect, flagged
+                // AURA_IS_DEBUFF), which made the mount count as harmful, so Dismount and right-click could not remove it (Discord 6 Dec)
+                case SPELL_AURA_MOUNTED:
                     return true;
                 case SPELL_AURA_SCHOOL_HEAL_ABSORB:
                 case SPELL_AURA_EMPATHY:

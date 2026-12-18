@@ -59,6 +59,7 @@
 #include "Loot.h"
 #include "LootMgr.h"
 #include "LootPackets.h"
+#include "LossOfControl.h"
 #include "MapUtils.h"
 #include "MiscPackets.h"
 #include "MotionMaster.h"
@@ -79,6 +80,7 @@
 #include "PlayerAI.h"
 #include "QuestDef.h"
 #include "RecentAllies.h"
+#include "ScriptMgr.h"
 #include "Spell.h"
 #include "ScheduledChangeAI.h"
 #include "ClassicRounding.h"
@@ -981,8 +983,9 @@ TC_GAME_API std::atomic<uint64> g_classicRageHitGained(0);
     if (!damageDone)
         return 0;
 
-    // Classic 1.60 (vanilla): rage from damage taken
-    if (attacker && attacker != victim && damagetype != NODAMAGE && damageTaken && victim->GetTypeId() == TYPEID_PLAYER && victim->GetPowerType() == POWER_RAGE)
+    // Classic 1.60 (vanilla): rage from damage taken (also with Classic.ForeverRage: not measured on live yet, see ClassicRage.h)
+    if (attacker && attacker != victim && damagetype != NODAMAGE && damageTaken && victim->GetTypeId() == TYPEID_PLAYER
+        && victim->GetPowerType() == POWER_RAGE)
         victim->RewardClassicRage(float(damageTaken), false);
 
     uint32 health = victim->GetHealth();
@@ -1319,8 +1322,9 @@ void Unit::CalculateSpellDamageTaken(SpellNonMeleeDamage* damageInfo, int32 dama
                         modOwner->ApplySpellMod(spellInfo, SpellModOp::CritDamageAndHealing, crit_bonus);
                     damage += crit_bonus;
 
-                    // Increase crit damage from SPELL_AURA_MOD_CRIT_DAMAGE_BONUS
+                    // Increase crit damage from SPELL_AURA_MOD_CRIT_DAMAGE_BONUS, and from SPELL_AURA_MOD_CRIT_DAMAGE_PCT_VERSUS on the victim's creature type
                     float critPctDamageMod = (GetTotalAuraMultiplierByMiscMask(SPELL_AURA_MOD_CRIT_DAMAGE_BONUS, spellInfo->GetSchoolMask()) - 1.0f) * 100;
+                    critPctDamageMod += GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_CRIT_DAMAGE_PCT_VERSUS, victim->GetCreatureTypeMask());
 
                     if (critPctDamageMod != 0)
                         AddPct(damage, critPctDamageMod);
@@ -1511,8 +1515,10 @@ void Unit::CalculateMeleeDamage(Unit* victim, CalcDamageInfo* damageInfo, Weapon
             // Crit bonus calc
             damageInfo->Damage *= 2;
 
-            // Increase crit damage from SPELL_AURA_MOD_CRIT_DAMAGE_BONUS
+            // Increase crit damage from SPELL_AURA_MOD_CRIT_DAMAGE_BONUS, and from SPELL_AURA_MOD_CRIT_DAMAGE_PCT_VERSUS on the victim's creature type
+            // (Classic 1.60 Humanoid and Monster Slaying: "increases critical damage caused against <types> by an additional 1%" per rank)
             float mod = (GetTotalAuraMultiplierByMiscMask(SPELL_AURA_MOD_CRIT_DAMAGE_BONUS, damageInfo->DamageSchoolMask) - 1.0f) * 100;
+            mod += GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_CRIT_DAMAGE_PCT_VERSUS, damageInfo->Target->GetCreatureTypeMask());
 
             if (mod != 0)
                 AddPct(damageInfo->Damage, mod);
@@ -1863,12 +1869,30 @@ void Unit::HandleEmoteCommand(Emote emoteId, Player* target /*=nullptr*/, Trinit
 }
 
 // Classic 1.60 (WoW Forever): a binary spell's hit roll took its whole resist, so a hit or tick of one that lands takes no partial resist
-// and no Spell Piercing bonus (EV-0142: 0 partial resists on the live realms' binary hits and ticks against hundreds expected)
+// (EV-0142: 0 partial resists on the live realms' binary hits and ticks against hundreds expected)
 static bool IsClassicBinaryResistRoll(SpellInfo const* spellInfo, ClassicResistRoll resistRoll)
 {
     if (resistRoll == ClassicResistRoll::Binary)
         return true;
     return resistRoll == ClassicResistRoll::Spell && spellInfo && spellInfo->HasAttribute(SPELL_ATTR0_CU_BINARY_SPELL);
+}
+
+// Classic 1.60 (WoW Forever, hotfix 114309 of 20 Nov 2026): the binary spells whose ticks take the Spell Piercing bonus, Mind Flay and
+// Insect Swarm (wowsims/forever, MIT, docs/evidence EV-0142: Mind Flay 483 of 5,398 ticks with a bonus against 388 expected, Insect Swarm
+// 1,089 of 9,240 against 1,051). The other binary ticks (Hurricane, Entangling Roots, Curse of Agony, Immolate's) take none.
+static bool IsClassicPiercedBinaryTick(SpellInfo const* spellInfo)
+{
+    if (!spellInfo)
+        return false;
+
+    switch (spellInfo->Id)
+    {
+        case 15407: case 17311: case 17312: case 17313: case 17314: case 18807: // Mind Flay
+        case 5570: case 24974: case 24975: case 24976: case 24977:               // Insect Swarm
+            return true;
+        default:
+            return false;
+    }
 }
 
 /*static*/ uint32 Unit::CalcSpellResistedDamage(Unit const* attacker, Unit* victim, uint32 damage, SpellSchoolMask schoolMask, SpellInfo const* spellInfo, bool periodicTick /*= false*/,
@@ -1979,8 +2003,14 @@ static bool IsClassicBinaryResistRoll(SpellInfo const* spellInfo, ClassicResistR
         if (Player const* player = caster->GetSpellModOwner())
         {
             victimResistance += float(player->GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_TARGET_RESISTANCE, schoolMask));
-            victimResistance -= float(player->GetSpellPenetrationItemMod());
-            victimResistance -= float(player->GetClassicSpellPenetration(schoolMask));
+            // Classic 1.60 (WoW Forever): a totem's attacks take none of the shaman's Spell Piercing (wowsims/forever, MIT, EV-0142: Magma
+            // Totem 186 of 26,257 hits with a bonus against 3,042 expected, Searing Totem 3 of 3,160 against 334)
+            Unit const* unitCaster = caster->ToUnit();
+            if (!unitCaster || !unitCaster->IsTotem())
+            {
+                victimResistance -= float(player->GetSpellPenetrationItemMod());
+                victimResistance -= float(player->GetClassicSpellPenetration(schoolMask));
+            }
         }
         else if (Unit const* unitCaster = caster->ToUnit())
             victimResistance += float(unitCaster->GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_TARGET_RESISTANCE, schoolMask));
@@ -1992,20 +2022,32 @@ static bool IsClassicBinaryResistRoll(SpellInfo const* spellInfo, ClassicResistR
 // Classic 1.60 (WoW Forever): Spell Piercing beyond the target's resistance makes the average resist negative, and the partial resist roll
 // on its size pays out bonus damage in tenths instead: a hit gains 10% or 20% (wowsims/forever, MIT, docs/evidence EV-0091 and EV-0092:
 // pierced hits carry a negative resisted amount of exactly 10% or 20%, about 2:1, at the caster's piercing rate). A tick at a tenth
-// of the share (ClassicTickResistShare) and a binary spell take none (Shadow Word: Pain 0 of 515 at 8 piercing, Flamestrike's ground
-// ticks 0 of 4,177, Frostbolt 0 of 425, Frost Nova 0 of 1,258, Mind Flay ticks 0 of 320), while Fire Blast, Blizzard's ticks and Devouring
-// Plague's, Pyroblast's and Starshards' ticks take it in full (EV-0092, EV-0142).
+// of the share (ClassicTickResistShare) takes none (Shadow Word: Pain 0 of 515 at 8 piercing, Flamestrike's ground ticks 0 of 4,177),
+// while Fire Blast, Blizzard's ticks and Devouring Plague's, Pyroblast's and Starshards' ticks take it in full (EV-0092, EV-0142).
+// Since hotfix 114309 (20 Nov 2026, build 71037) a binary hit that lands takes it at the full share too, still with no partial resist
+// (EV-0142: Frostbolt 1,863 of 6,276 hits against 1,802 expected, Cone of Cold 1,111 of 4,675, Arcane Wrath 898 of 3,385), and so do
+// Mind Flay's and Insect Swarm's ticks (IsClassicPiercedBinaryTick); Hurricane's ticks (ClassicResistRoll::Binary) and the other binary
+// ticks take none. A negative share under 1% pays nothing: 5 piercing at level 60 gives no bonus, 6 does (EV-0142 "The 1% cut": 0.11%
+// of hits at a 0.70-0.80% share against 5.88% expected). Credit: Everlake (buildthehomelab, GPL-3) ported it first.
 /*static*/ uint32 Unit::CalcSpellPiercingBonusDamage(Unit const* attacker, Unit* victim, uint32 damage, SpellSchoolMask schoolMask, SpellInfo const* spellInfo, bool periodicTick /*= false*/,
     ClassicResistRoll resistRoll /*= ClassicResistRoll::Spell*/)
 {
     if (!attacker || !(schoolMask & SPELL_SCHOOL_MASK_MAGIC))
         return 0;
 
-    if (IsClassicBinaryResistRoll(spellInfo, resistRoll) || ClassicTickResistShare(spellInfo, periodicTick, resistRoll) < 1.0f)
+    if (resistRoll == ClassicResistRoll::Binary)
+        return 0;
+
+    if (IsClassicBinaryResistRoll(spellInfo, resistRoll))
+    {
+        if (periodicTick && !IsClassicPiercedBinaryTick(spellInfo))
+            return 0;
+    }
+    else if (ClassicTickResistShare(spellInfo, periodicTick, resistRoll) < 1.0f)
         return 0;
 
     float const averageResist = Unit::CalculateSignedAverageResist(attacker, schoolMask, victim, spellInfo);
-    if (averageResist >= 0.0f)
+    if (averageResist > -0.01f)
         return 0;
 
     // the same tenths roll as CalcSpellResistedDamage, on the size of the negative share (always under 10% in practice)
@@ -2435,6 +2477,41 @@ void Unit::DoMeleeAttackIfReady()
     return rage;
 }
 
+namespace
+{
+// A swing's overkill against the victim's health before the hit, -1 for none (AttackerStateUpdate and its landed log)
+int32 GetSwingOverDamage(CalcDamageInfo const* damageInfo)
+{
+    uint64 const health = damageInfo->Target->GetHealth();
+    return damageInfo->Damage > health ? int32(damageInfo->Damage - health) : -1;
+}
+
+void FillAttackerStateUpdate(WorldPackets::CombatLog::AttackerStateUpdate& packet, CalcDamageInfo const* damageInfo, int32 overDamage)
+{
+    packet.Flags = damageInfo->HitInfo;
+    packet.AttackerGUID = damageInfo->Attacker->GetGUID();
+    packet.VictimGUID = damageInfo->Target->GetGUID();
+    packet.Damage = damageInfo->Damage;
+    packet.OriginalDamage = damageInfo->OriginalDamage;
+    packet.OverDamage = overDamage;
+
+    packet.SubDmg.emplace();
+    packet.SubDmg->SchoolMask = damageInfo->DamageSchoolMask;   // School of sub damage
+    packet.SubDmg->FDamage = damageInfo->Damage;                // sub damage
+    packet.SubDmg->Damage = damageInfo->Damage;                 // Sub Damage
+    packet.SubDmg->Absorbed = damageInfo->Absorb;
+    packet.SubDmg->Resisted = damageInfo->Resist;
+
+    packet.VictimState = damageInfo->TargetState;
+    packet.BlockAmount = damageInfo->Blocked;
+    packet.RageGained = damageInfo->RageGained;
+
+    WorldPackets::Spells::ContentTuningParams contentTuningParams;
+    if (contentTuningParams.GenerateDataForUnits(damageInfo->Attacker, damageInfo->Target))
+        packet.ContentTuning = contentTuningParams;
+}
+}
+
 void Unit::AttackerStateUpdate(Unit* victim, WeaponAttackType attType, bool extra)
 {
     if (HasUnitFlag(UNIT_FLAG_PACIFIED))
@@ -2531,22 +2608,54 @@ void Unit::AttackerStateUpdate(Unit* victim, WeaponAttackType attType, bool extr
                         if (dualWieldSpec->GetAuraType() == SPELL_AURA_DUMMY)
                             offHandRageBonusPct = float(dualWieldSpec->GetAmount());
                 // kept fractional until the rage is worked out, so the talent's bonus is not rounded away on small hits
-                float const rageDamage = ClassicRage::SwingRageDamage(damageInfo.HitOutCome == MELEE_HIT_DODGE || damageInfo.HitOutCome == MELEE_HIT_PARRY,
-                    damageInfo.CleanDamage, damageInfo.Damage + damageInfo.Absorb, offHandRageBonusPct);
-                if (rageDamage > 0.0f)
+                bool const dodgeOrParry = damageInfo.HitOutCome == MELEE_HIT_DODGE || damageInfo.HitOutCome == MELEE_HIT_PARRY;
+                if (sWorld->getBoolConfig(CONFIG_CLASSIC_FOREVER_RAGE))
                 {
-                    damageInfo.HitInfo |= HITINFO_RAGE_GAIN;
-                    damageInfo.RageGained = RewardClassicRage(rageDamage, true);
-                    g_classicRageHitDamage.fetch_add(uint64(rageDamage + 0.5f), std::memory_order_relaxed);
-                    g_classicRageHitGained.fetch_add(uint64(std::max<int64>(int64(damageInfo.RageGained), 0)), std::memory_order_relaxed);
+                    // Classic.ForeverRage (row 558): rage from the weapon's speed, not the damage; a dodge or parry gives none on live
+                    bool twoHand = false;
+                    float speedSec = float(GetBaseAttackTime(damageInfo.AttackType)) / 1000.0f;
+                    if (Player const* player = ToPlayer())
+                        if (Item const* weapon = player->GetWeaponForAttack(damageInfo.AttackType, true))
+                        {
+                            twoHand = weapon->GetTemplate()->GetInventoryType() == INVTYPE_2HWEAPON;
+                            speedSec = float(weapon->GetTemplate()->GetDelay()) / 1000.0f;
+                        }
+                    float const perSpeed = sWorld->getFloatConfig(twoHand ? CONFIG_CLASSIC_FOREVER_RAGE_TWO_HAND : CONFIG_CLASSIC_FOREVER_RAGE_ONE_HAND);
+                    float rage = ClassicRage::ForeverSwingRage(speedSec, perSpeed, damageInfo.HitOutCome == MELEE_HIT_CRIT,
+                        damageInfo.AttackType == OFF_ATTACK, offHandRageBonusPct);
+                    AddPct(rage, GetTotalAuraModifier(SPELL_AURA_MOD_RAGE_FROM_DAMAGE_DEALT));
+                    rage *= sWorld->getRate(RATE_POWER_RAGE_INCOME);
+                    if (!dodgeOrParry && rage > 0.0f)
+                    {
+                        damageInfo.HitInfo |= HITINFO_RAGE_GAIN;
+                        damageInfo.RageGained = ModifyPower(POWER_RAGE, int32(rage * 10), false);
+                    }
+                }
+                else
+                {
+                    float const rageDamage = ClassicRage::SwingRageDamage(dodgeOrParry,
+                        damageInfo.CleanDamage, damageInfo.Damage + damageInfo.Absorb, offHandRageBonusPct);
+                    if (rageDamage > 0.0f)
+                    {
+                        damageInfo.HitInfo |= HITINFO_RAGE_GAIN;
+                        damageInfo.RageGained = RewardClassicRage(rageDamage, true);
+                        g_classicRageHitDamage.fetch_add(uint64(rageDamage + 0.5f), std::memory_order_relaxed);
+                        g_classicRageHitGained.fetch_add(uint64(std::max<int64>(int64(damageInfo.RageGained), 0)), std::memory_order_relaxed);
+                    }
                 }
             }
 
-            SendAttackStateUpdate(&damageInfo);
+            // the overkill is the swing against the health before it; the landed log goes out once the damage is dealt, with the victim's
+            // real health then: what DealDamage takes off can differ from the swing (scaled creatures, sparring, scripts that hold a
+            // creature's health, god mode), and the client shows the log's health on the victim's frame
+            int32 const overDamage = GetSwingOverDamage(&damageInfo);
+            SendAttackStateUpdate(&damageInfo, false);
 
             _lastDamagedTargetGuid = victim->GetGUID();
 
             DealMeleeDamage(&damageInfo, true);
+
+            SendAttackSwingLandedLog(&damageInfo, overDamage);
 
             DamageInfo dmgInfo(damageInfo);
             Unit::ProcSkillsAndAuras(damageInfo.Attacker, damageInfo.Target, damageInfo.ProcAttacker, damageInfo.ProcVictim, PROC_SPELL_TYPE_NONE, PROC_SPELL_PHASE_NONE, dmgInfo.GetHitMask(), nullptr, &dmgInfo, nullptr);
@@ -2617,9 +2726,6 @@ MeleeHitOutcome Unit::RollMeleeOutcomeAgainst(Unit const* victim, WeaponAttackTy
 
     int32    sum = 0, tmp = 0;
     int32    roll = urand(0, 9999);
-
-    int32 attackerLevel = GetLevelForTarget(victim);
-    int32 victimLevel = victim->GetLevelForTarget(this);
 
     // check if attack comes from behind, nobody can parry or block if attacker is behind
     bool canParryOrBlock = victim->HasInArc(float(M_PI), this) || victim->HasAuraType(SPELL_AURA_IGNORE_HIT_DIRECTION);
@@ -3002,6 +3108,9 @@ float Unit::GetUnitDodgeChance(WeaponAttackType attType, Unit const* victim) con
     // Reduce dodge chance by attacker expertise rating
     if (GetTypeId() == TYPEID_PLAYER)
         chance -= ToPlayer()->GetExpertiseDodgeOrParryReduction(attType);
+    // WoW Forever: a pet shares its owner's expertise (official coefficient unpublished — pass-through, conf-gated)
+    else if (sWorld->getBoolConfig(CONFIG_CLASSIC_PET_GEAR_SCALING) && IsPet() && GetOwner() && GetOwner()->IsPlayer())
+        chance -= GetOwner()->ToPlayer()->GetExpertiseDodgeOrParryReduction(attType) * sWorld->getFloatConfig(CONFIG_CLASSIC_PET_SCALING_EXPERTISE);
     else
         chance -= GetTotalAuraModifier(SPELL_AURA_MOD_EXPERTISE) / 4.0f;
     return std::max(chance, 0.0f);
@@ -3051,6 +3160,9 @@ float Unit::GetUnitParryChance(WeaponAttackType attType, Unit const* victim) con
     // Reduce parry chance by attacker expertise rating
     if (GetTypeId() == TYPEID_PLAYER)
         chance -= ToPlayer()->GetExpertiseDodgeOrParryReduction(attType);
+    // WoW Forever: a pet shares its owner's expertise (official coefficient unpublished — pass-through, conf-gated)
+    else if (sWorld->getBoolConfig(CONFIG_CLASSIC_PET_GEAR_SCALING) && IsPet() && GetOwner() && GetOwner()->IsPlayer())
+        chance -= GetOwner()->ToPlayer()->GetExpertiseDodgeOrParryReduction(attType) * sWorld->getFloatConfig(CONFIG_CLASSIC_PET_SCALING_EXPERTISE);
     else
         chance -= GetTotalAuraModifier(SPELL_AURA_MOD_EXPERTISE) / 4.0f;
     return std::max(chance, 0.0f);
@@ -3101,6 +3213,16 @@ float Unit::GetUnitBlockChance(WeaponAttackType attType, Unit const* victim) con
     return std::max(chance, 0.0f);
 }
 
+// Classic 1.60 (WoW Forever) Summon Hawk: the hunter whose hawk this is, or nullptr for any other unit
+static Player const* GetSummonHawkHunter(Unit const* unit)
+{
+    if (unit->GetTypeId() != TYPEID_UNIT || unit->GetEntry() != PET_HUNTER_HAWK || !unit->IsGuardian())
+        return nullptr;
+
+    Unit const* owner = unit->GetOwner();
+    return owner ? owner->ToPlayer() : nullptr;
+}
+
 float Unit::GetUnitCriticalChanceDone(WeaponAttackType attackType) const
 {
     float chance = 0.0f;
@@ -3130,6 +3252,15 @@ float Unit::GetUnitCriticalChanceDone(WeaponAttackType attackType) const
             chance = 5.0f;
             chance += GetTotalAuraModifier(SPELL_AURA_MOD_WEAPON_CRIT_PERCENT);
             chance += GetTotalAuraModifier(SPELL_AURA_MOD_CRIT_PCT);
+
+            // WoW Forever's Summon Hawk crits as its hunter's tamed pet does (wowsims/forever, MIT, docs/evidence EV-0074): the higher of
+            // the hunter's melee and ranged crit, as the tamed pet's owner scaling aura gives it, and Ferocity whole
+            if (Player const* hunter = GetSummonHawkHunter(this))
+            {
+                chance += std::max(*hunter->m_activePlayerData->CritPercentage, *hunter->m_activePlayerData->RangedCritPercentage);
+                if (AuraEffect const* ferocity = hunter->GetAuraEffect(SPELL_HUNTER_HAWK_FEROCITY, EFFECT_0))
+                    chance += float(ferocity->GetAmount());
+            }
         }
     }
 
@@ -3264,9 +3395,19 @@ void Unit::_UpdateAutoRepeatSpell()
     if (HasAuraType(SPELL_AURA_DISABLE_AUTOATTACK))
         return;
 
+    // Classic 1.60: a channel holds Auto Shot until it ends, even one that keeps the ranged timer running (Volley 14295 has
+    // SPELL_ATTR2_DO_NOT_RESET_COMBAT_TIMERS). A shot fired mid-channel is an action, and Volley's channel ends on actions
+    // (ChannelInterruptFlags Action), so every Auto Shot cut Volley short with no tick landed (RU row 345, probe ru345-1127:
+    // Volley cancelled 0.7 s in, SPELL_FAILED_INTERRUPTED, at the next Auto Shot). The timer keeps running, so the shot
+    // that was due leaves as soon as the channel ends.
+    Spell const* channel = m_currentSpells[CURRENT_CHANNELED_SPELL];
+    bool const channelHoldsAutoShot = classicAutoShot && channel && channel->getState() != SPELL_STATE_FINISHED
+        && !channel->GetSpellInfo()->HasAttribute(SPELL_ATTR5_ALLOW_ACTIONS_DURING_CHANNEL);
+
     // check "realtime" interrupts
     // don't cancel spells which are affected by a SPELL_AURA_CAST_WHILE_WALKING effect
-    if ((isMoving() && m_currentSpells[CURRENT_AUTOREPEAT_SPELL]->CheckMovement() != SPELL_CAST_OK) || IsNonMeleeSpellCast(false, false, true, autoRepeatSpellInfo->Id == 75))
+    if ((isMoving() && m_currentSpells[CURRENT_AUTOREPEAT_SPELL]->CheckMovement() != SPELL_CAST_OK) || IsNonMeleeSpellCast(false, false, true, autoRepeatSpellInfo->Id == 75)
+        || channelHoldsAutoShot)
     {
         // cancel wand shoot
         if (autoRepeatSpellInfo->Id != 75)
@@ -3305,7 +3446,7 @@ void Unit::_UpdateAutoRepeatSpell()
     // castroutine
     if (isAttackReady(RANGED_ATTACK) && m_currentSpells[CURRENT_AUTOREPEAT_SPELL]->getState() != SPELL_STATE_PREPARING)
     {
-        if (classicAutoShot && !IsClassicAutoShotWindupDone())
+        if ((classicAutoShot || autoRepeatSpellInfo->Id == ClassicAutoShot::WandShootSpellId) && !IsClassicAutoShotWindupDone(autoRepeatSpellInfo->Id))
             return;
 
         // Check if able to cast
@@ -3420,9 +3561,9 @@ void Unit::SetCurrentCastSpell(Spell* pSpell)
         }
         case CURRENT_AUTOREPEAT_SPELL:
         {
-            // Classic 1.60: Auto Shot turned on (not the next shot of a running one) starts its half-second wind-up
-            if (pSpell->GetSpellInfo()->Id == ClassicAutoShot::SpellId
-                && (!m_currentSpells[CSpellType] || m_currentSpells[CSpellType]->GetSpellInfo()->Id != ClassicAutoShot::SpellId))
+            // Classic 1.60: Auto Shot or a wand's Shoot turned on (not the next shot of a running one) starts its half-second wind-up
+            if (ClassicAutoShot::HasWindup(pSpell->GetSpellInfo()->Id)
+                && (!m_currentSpells[CSpellType] || m_currentSpells[CSpellType]->GetSpellInfo()->Id != pSpell->GetSpellInfo()->Id))
             {
                 m_classicAutoShotStillSince = GameTime::GetGameTimeMS();
                 m_classicAutoShotLastReported = SPELL_CAST_OK;
@@ -3520,14 +3661,14 @@ void Unit::FinishSpell(CurrentSpellTypes spellType, SpellCastResult result /*= S
     spell->finish(result);
 }
 
-bool Unit::IsClassicAutoShotWindupDone() const
+bool Unit::IsClassicAutoShotWindupDone(uint32 spellId) const
 {
-    if (GetTypeId() != TYPEID_PLAYER)
+    if (GetTypeId() != TYPEID_PLAYER || !ClassicAutoShot::HasWindup(spellId))
         return true;
 
-    // Auto Shot not on yet: this is the shot that turns it on, the wind-up starts with it
+    // not on yet: this is the shot that turns it on, the wind-up starts with it
     Spell const* current = m_currentSpells[CURRENT_AUTOREPEAT_SPELL];
-    if (!current || current->GetSpellInfo()->Id != ClassicAutoShot::SpellId)
+    if (!current || current->GetSpellInfo()->Id != spellId)
         return false;
 
     return ClassicAutoShot::IsWindupDone(GameTime::GetGameTimeMS(), m_classicAutoShotStillSince);
@@ -3689,6 +3830,11 @@ bool Unit::IsUnderWater() const
     return GetLiquidStatus() & LIQUID_MAP_UNDER_WATER;
 }
 
+bool Unit::IsSwimmingOrSubmerged() const
+{
+    return IsUnderWater() || (IsInWater() && HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING));
+}
+
 bool Unit::IsOnOceanFloor() const
 {
     return GetLiquidStatus() & LIQUID_MAP_OCEAN_FLOOR;
@@ -3706,8 +3852,8 @@ void Unit::UpdateLiquidStatusOnPositionChange(Optional<LiquidData> const& newLiq
     if (!IsControlledByPlayer())
         return;
 
-    // remove appropriate auras if we are swimming/not swimming respectively
-    if (IsInWater())
+    // remove appropriate auras if we are swimming/not swimming respectively (wading is not swimming: a ground mount stays on)
+    if (IsSwimmingOrSubmerged())
         RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags::UnderWater);
     else
         RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags::AboveWater);
@@ -3897,6 +4043,38 @@ void Unit::_ApplyAuraEffect(Aura* aura, uint8 effIndex)
 
 // handles effects of aura application
 // should be done after registering aura in lists
+void LossOfControl::SendAuraUpdate(AuraApplication const* aurApp, uint32 effMask)
+{
+    Unit* target = aurApp->GetTarget();
+    // the alert hangs on the aura's slot (the client clears it when that slot's aura goes), so a hidden aura (no slot) gets none
+    if (target->GetTypeId() != TYPEID_PLAYER || aurApp->IsPositive() || aurApp->GetSlot() >= MAX_AURAS)
+        return;
+
+    Aura const* aura = aurApp->GetBase();
+    WorldPackets::Spells::LossOfControlAuraUpdate update;
+    update.AffectedGUID = target->GetGUID();
+    for (AuraEffect const* aurEff : aura->GetAuraEffects())
+    {
+        if (!(effMask & (1 << aurEff->GetEffIndex())) || !aurApp->HasEffect(aurEff->GetEffIndex()))
+            continue;
+
+        Mechanics const mechanic = aura->GetSpellInfo()->GetEffectMechanic(aurEff->GetEffIndex());
+        LossOfControl::Type const type = LossOfControl::TypeForAura(aurEff->GetAuraType(), mechanic);
+        if (type == LossOfControl::TYPE_NONE)
+            continue;
+
+        WorldPackets::Spells::LossOfControlInfo& info = update.Infos.emplace_back();
+        info.Duration = aura->GetDuration();
+        info.AuraSlot = aurApp->GetSlot();
+        info.EffectIndex = aurEff->GetEffIndex();
+        info.Type = type;
+        info.Mechanic = uint8(mechanic);
+    }
+
+    if (!update.Infos.empty())
+        target->SendMessageToSet(update.Write(), true);
+}
+
 void Unit::_ApplyAura(AuraApplication* aurApp, uint32 effMask)
 {
     Aura* aura = aurApp->GetBase();
@@ -3947,6 +4125,9 @@ void Unit::_ApplyAura(AuraApplication* aurApp, uint32 effMask)
                 break;
         }
     }
+
+    if (!aurApp->GetRemoveMode())
+        LossOfControl::SendAuraUpdate(aurApp, effMask);
 
     if (Player* player = ToPlayer())
     {
@@ -6036,65 +6217,44 @@ void Unit::SendSpellDamageImmune(Unit* target, uint32 spellId, bool isPeriodic)
     SendMessageToSet(spellOrDamageImmune.Write(), true);
 }
 
-void Unit::SendAttackStateUpdate(CalcDamageInfo* damageInfo)
+void Unit::SendAttackStateUpdate(CalcDamageInfo* damageInfo, bool sendSwingLandedLog /*= true*/)
 {
+    int32 const overDamage = GetSwingOverDamage(damageInfo);
+
     WorldPackets::CombatLog::AttackerStateUpdate packet;
-    packet.Flags = damageInfo->HitInfo;
-    packet.AttackerGUID = damageInfo->Attacker->GetGUID();
-    packet.VictimGUID = damageInfo->Target->GetGUID();
-    packet.Damage = damageInfo->Damage;
-    packet.OriginalDamage = damageInfo->OriginalDamage;
-    int32 overkill = damageInfo->Damage - damageInfo->Target->GetHealth();
-    packet.OverDamage = (overkill < 0 ? -1 : overkill);
-
-    packet.SubDmg.emplace();
-    packet.SubDmg->SchoolMask = damageInfo->DamageSchoolMask;   // School of sub damage
-    packet.SubDmg->FDamage = damageInfo->Damage;                // sub damage
-    packet.SubDmg->Damage = damageInfo->Damage;                 // Sub Damage
-    packet.SubDmg->Absorbed = damageInfo->Absorb;
-    packet.SubDmg->Resisted = damageInfo->Resist;
-
-    packet.VictimState = damageInfo->TargetState;
-    packet.BlockAmount = damageInfo->Blocked;
-    packet.RageGained = damageInfo->RageGained;
-
+    FillAttackerStateUpdate(packet, damageInfo, overDamage);
     packet.LogData.Initialize(damageInfo->Attacker);
-
-    WorldPackets::Spells::ContentTuningParams contentTuningParams;
-    if (contentTuningParams.GenerateDataForUnits(damageInfo->Attacker, damageInfo->Target))
-        packet.ContentTuning = contentTuningParams;
-
     SendCombatLogMessage(&packet);
 
-    // Classic 1.60: the official server follows every swing with SMSG_ATTACK_SWING_LANDED_LOG to the players in it (sniff 70205:
-    // uint32 0, then the same swing with the victim's log data); the client's combat log swing events use it
-    if (damageInfo->Attacker->GetTypeId() == TYPEID_PLAYER || damageInfo->Target->GetTypeId() == TYPEID_PLAYER)
-    {
-        WorldPackets::CombatLog::AttackerStateUpdate landed;
-        landed.Flags = packet.Flags;
-        landed.AttackerGUID = packet.AttackerGUID;
-        landed.VictimGUID = packet.VictimGUID;
-        landed.Damage = packet.Damage;
-        landed.OriginalDamage = packet.OriginalDamage;
-        landed.OverDamage = packet.OverDamage;
-        landed.SubDmg = packet.SubDmg;
-        landed.VictimState = packet.VictimState;
-        landed.BlockAmount = packet.BlockAmount;
-        landed.RageGained = packet.RageGained;
-        landed.ContentTuning = packet.ContentTuning;
-        landed.LogData.Initialize(damageInfo->Target);
-        landed.Write();
-
-        WorldPacket const* round = landed.GetFullLogPacket();
-        WorldPacket landedLog(SMSG_ATTACK_SWING_LANDED_LOG, 4 + round->size());
-        landedLog << uint32(0);
-        landedLog.append(round->data(), round->size());
-        for (Unit* unit : { damageInfo->Attacker, damageInfo->Target })
-            if (Player* player = unit->ToPlayer())
-                player->SendDirectMessage(&landedLog);
-    }
+    // callers without a swing of their own to deal (scripts, commands, misses) have already dealt any damage
+    if (sendSwingLandedLog)
+        SendAttackSwingLandedLog(damageInfo, overDamage);
 
     DeathRecap::RecordMelee(damageInfo);
+}
+
+void Unit::SendAttackSwingLandedLog(CalcDamageInfo const* damageInfo, int32 overDamage)
+{
+    // Classic 1.60: the official server follows every swing with SMSG_ATTACK_SWING_LANDED_LOG to the players in it (sniff 70205:
+    // uint32 0, then the same swing with the victim's log data); the client's combat log swing events use it, and the client shows
+    // the log's health on the victim's frame. So it reads the victim's health after the damage was dealt: a guess (health before
+    // minus the swing, 12-07) put health on the frame that the victim never had whenever DealDamage took off another amount
+    // (Jabartik, 12-06 and 12-12).
+    if (damageInfo->Attacker->GetTypeId() != TYPEID_PLAYER && damageInfo->Target->GetTypeId() != TYPEID_PLAYER)
+        return;
+
+    WorldPackets::CombatLog::AttackerStateUpdate landed;
+    FillAttackerStateUpdate(landed, damageInfo, overDamage);
+    landed.LogData.Initialize(damageInfo->Target);
+    landed.Write();
+
+    WorldPacket const* round = landed.GetFullLogPacket();
+    WorldPacket landedLog(SMSG_ATTACK_SWING_LANDED_LOG, 4 + round->size());
+    landedLog << uint32(0);
+    landedLog.append(round->data(), round->size());
+    for (Unit* unit : { damageInfo->Attacker, damageInfo->Target })
+        if (Player* player = unit->ToPlayer())
+            player->SendDirectMessage(&landedLog);
 }
 
 void Unit::SendAttackStateUpdate(uint32 HitInfo, Unit* target, uint8 /*SwingType*/, SpellSchoolMask damageSchoolMask, uint32 Damage, uint32 AbsorbDamage, uint32 Resist, VictimState TargetState, uint32 BlockedAmount, uint32 RageGained)
@@ -6648,6 +6808,21 @@ Minion* Unit::GetFirstMinion() const
     return nullptr;
 }
 
+// Pet::LoadPetFromDB claims the control slot before the asynchronous map insertion.
+static Pet* FindLoadingGuardianPet(Unit const& owner)
+{
+    ObjectGuid const guid = owner.GetPetGUID();
+    if (!guid.IsPet())
+        return nullptr;
+
+    for (Unit* controlled : owner.m_Controlled)
+        if (controlled->GetGUID() == guid && controlled->GetOwnerGUID() == owner.GetGUID())
+            if (Pet* pet = controlled->ToPet(); pet && pet->IsLoading())
+                return pet;
+
+    return nullptr;
+}
+
 Guardian* Unit::GetGuardianPet() const
 {
     ObjectGuid pet_guid = GetPetGUID();
@@ -6656,6 +6831,9 @@ Guardian* Unit::GetGuardianPet() const
         if (Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid))
             if (pet->HasUnitTypeMask(UNIT_MASK_GUARDIAN))
                 return (Guardian*)pet;
+
+        if (FindLoadingGuardianPet(*this))
+            return nullptr;
 
         TC_LOG_FATAL("entities.unit", "Unit::GetGuardianPet: Guardian {} not exist.", pet_guid.ToString());
         const_cast<Unit*>(this)->SetPetGUID(ObjectGuid::Empty);
@@ -6695,7 +6873,11 @@ void Unit::SetMinion(Minion *minion, bool apply)
         // Can only have one pet. If a new one is summoned, dismiss the old one.
         if (minion->IsGuardianPet())
         {
-            if (Guardian* oldPet = GetGuardianPet())
+            Guardian* oldPet = FindLoadingGuardianPet(*this);
+            if (!oldPet)
+                oldPet = GetGuardianPet();
+
+            if (oldPet)
             {
                 if (oldPet != minion && (oldPet->IsPet() || minion->IsPet() || oldPet->GetEntry() != minion->GetEntry()))
                 {
@@ -7253,9 +7435,33 @@ static ClassicSpellValue::Value const* ClassicCoefficientRow(SpellInfo const* sp
 // Classic 1.60: the spell power / healing power factor of an effect with the vanilla level penalty in. A vanilla table row is
 // already penalised and is taken as it is; the client's coefficient is the unpenalized one and gets 1 - (20 - spell level) * 3.75%
 // below level 20 (Fireball rank 1: 0.429 x 0.2875 = 0.123). See ClassicSpellValue::BonusCoefficientWithLevelPenalty.
-static float ClassicBonusCoefficient(SpellInfo const* spellProto, SpellEffectInfo const& spellEffectInfo)
+// A spell an aura triggers (a seal's hit, a shield's proc) takes the level of the aura that cast it: the client gives many of them
+// spell level 1, so they were penalised like a level 1 spell. WoW Forever: Seal of Fury rank 5's hit (20418, level 1) is
+// floor(35 + 0.1 x spell power) on live, no penalty (wowsims/forever EV-0143, 437 + 591 level 60 hits); with level 1 it got 0.029.
+static float ClassicBonusCoefficient(SpellInfo const* spellProto, SpellEffectInfo const& spellEffectInfo, Spell const* spell = nullptr)
 {
-    return ClassicSpellValue::BonusCoefficientWithLevelPenalty(ClassicCoefficientRow(spellProto, spellEffectInfo), spellEffectInfo.BonusCoefficient, int32(spellProto->SpellLevel));
+    int32 spellLevel = int32(spellProto->SpellLevel);
+    if (spell)
+        if (SpellInfo const* triggeringAura = spell->GetTriggeredByAuraSpell())
+            spellLevel = std::max(spellLevel, int32(triggeringAura->SpellLevel));
+    return ClassicSpellValue::BonusCoefficientWithLevelPenalty(ClassicCoefficientRow(spellProto, spellEffectInfo), spellEffectInfo.BonusCoefficient, spellLevel);
+}
+
+// Classic 1.60 (WoW Forever): a player's priest heal rank keeps (32 + its MaxLevel - the caster's level) / 20 of its +healing factor,
+// at least a tenth and at most all of it; the rank's base amount stays its own. At level 60 every rank with a MaxLevel of 48 or more
+// keeps it all. Live logs: 727 points over 28 priest heal ranks, 11 to 30 November, Heal rank 4 at level 60 reading 0.555 against the
+// formula's 0.55 (wowsims/forever, MIT, docs/evidence EV-0243). Direct heals and heal ticks only: a rank with no MaxLevel (Prayer of
+// Mending) and the absorbs (Power Word: Shield) keep theirs.
+static float ClassicPriestHealDownrankFactor(Unit const* caster, SpellInfo const* spellProto, SpellEffectInfo const& spellEffectInfo)
+{
+    if (!caster->IsPlayer() || spellProto->SpellFamilyName != SPELLFAMILY_PRIEST || !spellProto->MaxLevel)
+        return 1.0f;
+
+    if (!spellEffectInfo.IsEffect(SPELL_EFFECT_HEAL) && !spellEffectInfo.IsAura(SPELL_AURA_PERIODIC_HEAL))
+        return 1.0f;
+
+    float const share = (32.0f + float(spellProto->MaxLevel) - float(caster->GetLevel())) / 20.0f;
+    return std::clamp(share, 0.1f, 1.0f);
 }
 
 int32 Unit::SpellDamageBonusDone(Unit* victim, SpellInfo const* spellProto, int32 pdamage, DamageEffectType damagetype, SpellEffectInfo const& spellEffectInfo, uint32 stack /*= 1*/, Spell* spell /*= nullptr*/, AuraEffect const* aurEff /*= nullptr*/) const
@@ -7364,7 +7570,7 @@ float Unit::SpellDamageBonusDoneExact(Unit* victim, SpellInfo const* spellProto,
     float takenTotal = 0.0f;
     if (DoneAdvertisedBenefit || takenBenefit)
     {
-        float coeff = ClassicBonusCoefficient(spellProto, spellEffectInfo);
+        float coeff = ClassicBonusCoefficient(spellProto, spellEffectInfo, spell);
         if (Player* modOwner = GetSpellModOwner())
         {
             coeff *= 100.0f;
@@ -7385,6 +7591,43 @@ float Unit::SpellDamageBonusDoneExact(Unit* victim, SpellInfo const* spellProto,
         modOwner->ApplySpellMod(spellProto, damagetype == DOT ? SpellModOp::PeriodicHealingAndDamage : SpellModOp::HealingAndDamage, tmpDamage);
 
     return std::max(tmpDamage, 0.0f);
+}
+
+// Classic 1.60 (Blizzard, hotfix of 1 December 2026): "Damage done by all outdoor world enemies increased by 20%" and "Damage done by
+// enemies in high-level (50+) dungeons increased by 10%", with the 15 health per point of stamina. Only what a creature of the world does
+// to players and what they control, so fights between NPCs stay as they were. Raids and battlegrounds are unchanged.
+static float GetClassicEnemyDamageMod(Unit const* attacker, Unit const* victim)
+{
+    if (attacker->GetTypeId() != TYPEID_UNIT || attacker->GetCharmerOrOwnerPlayerOrPlayerItself()
+        || !victim->GetCharmerOrOwnerPlayerOrPlayerItself())
+        return 1.0f;
+
+    Map const* map = attacker->FindMap();
+    if (!map)
+        return 1.0f;
+
+    uint32 pct = 0;
+    if (map->IsWorldMap())
+        pct = sWorld->getIntConfig(CONFIG_CLASSIC_ENEMY_DAMAGE_OUTDOOR_PCT);
+    else
+    {
+        switch (map->GetId())
+        {
+            case 229:   // Blackrock Spire
+            case 230:   // Blackrock Depths
+            case 289:   // Scholomance
+            case 329:   // Stratholme
+            case 429:   // Dire Maul
+            case 2974:  // Blackmaw Hold
+            case 3001:  // Shaper's Terrace
+                pct = sWorld->getIntConfig(CONFIG_CLASSIC_ENEMY_DAMAGE_HIGH_DUNGEON_PCT);
+                break;
+            default:
+                break;
+        }
+    }
+
+    return 1.0f + float(pct) / 100.0f;
 }
 
 float Unit::SpellDamagePctDone(Unit* victim, SpellInfo const* spellProto, DamageEffectType damagetype, SpellEffectInfo const& spellEffectInfo) const
@@ -7411,6 +7654,8 @@ float Unit::SpellDamagePctDone(Unit* victim, SpellInfo const* spellProto, Damage
     // Pet damage?
     if (GetTypeId() == TYPEID_UNIT && !IsPet())
         DoneTotalMod *= ToCreature()->GetSpellDamageMod(ToCreature()->GetCreatureTemplate()->Classification);
+
+    DoneTotalMod *= GetClassicEnemyDamageMod(this, victim);
 
     // Classic 1.60: a hunter pet's mood (unhappy 75%, content 100%, happy 125%)
     if (Pet const* pet = ToPet())
@@ -7781,6 +8026,7 @@ float Unit::SpellCritChanceTaken(Unit const* caster, Spell* spell, AuraEffect co
     if (caster)
     {
         crit_mod += (caster->GetTotalAuraMultiplierByMiscMask(SPELL_AURA_MOD_CRIT_DAMAGE_BONUS, spellProto->GetSchoolMask()) - 1.0f) * 100;
+        crit_mod += caster->GetTotalAuraModifierByMiscMask(SPELL_AURA_MOD_CRIT_DAMAGE_PCT_VERSUS, victim->GetCreatureTypeMask());
 
         if (crit_bonus != 0)
             AddPct(crit_bonus, crit_mod);
@@ -7895,13 +8141,15 @@ int32 Unit::SpellHealingBonusDone(Unit* victim, SpellInfo const* spellProto, int
     // Default calculation
     if (DoneAdvertisedBenefit)
     {
-        float coeff = ClassicBonusCoefficient(spellProto, spellEffectInfo);
+        float coeff = ClassicBonusCoefficient(spellProto, spellEffectInfo, spell);
         if (Player* modOwner = GetSpellModOwner())
         {
             coeff *= 100.0f;
             modOwner->ApplySpellMod(spellProto, SpellModOp::BonusCoefficient, coeff);
             coeff /= 100.0f;
         }
+
+        coeff *= ClassicPriestHealDownrankFactor(this, spellProto, spellEffectInfo);   // Classic 1.60: EV-0243
 
         float const spellPowerDone = DoneAdvertisedBenefit * coeff * stack;
         DoneTotal += int32(spellPowerDone);
@@ -8575,6 +8823,8 @@ int32 Unit::MeleeDamageBonusDone(Unit* pVictim, int32 damage, WeaponAttackType a
     if (Pet const* pet = ToPet())
         DoneTotalMod *= pet->GetHappinessDamageMod();
 
+    DoneTotalMod *= GetClassicEnemyDamageMod(this, pVictim);
+
     SpellSchoolMask schoolMask = spellProto ? spellProto->GetSchoolMask() : damageSchoolMask;
 
     if (!(schoolMask & SPELL_SCHOOL_MASK_NORMAL))
@@ -8906,7 +9156,9 @@ MountCapabilityEntry const* Unit::GetMountCapability(uint32 mountType) const
     LiquidData liquid;
     ZLiquidStatus liquidStatus = GetMap()->GetLiquidStatus(GetPhaseShift(), GetPositionX(), GetPositionY(), GetPositionZ(), {}, &liquid);
     isSubmerged = (liquidStatus & LIQUID_MAP_UNDER_WATER) != 0 || HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING);
-    isInWater = (liquidStatus & (LIQUID_MAP_IN_WATER | LIQUID_MAP_UNDER_WATER)) != 0;
+    // Water up to the knees is not water for a mount: only swim depth counts (see IsSwimmingOrSubmerged)
+    isInWater = (liquidStatus & LIQUID_MAP_UNDER_WATER) != 0 ||
+        ((liquidStatus & LIQUID_MAP_IN_WATER) != 0 && HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING));
 
     for (MountTypeXCapabilityEntry const* mountTypeXCapability : *capabilities)
     {
@@ -10679,9 +10931,27 @@ void Unit::SetPower(Powers power, int32 val, bool withPowerUpdate /*= true*/)
         }
     }
 
+    // Diagnostic (RU Discord, Nursa, 11-22): a rogue's combat text says one combo point more than the target frame, up to 6. Logs every change
+    // of a rogue's points with the maximum and the spell in progress, a couple of hundred lines at most, so a test run shows whether the
+    // server holds a point too many or only the client counts one.
+    if (power == POWER_COMBO_POINTS && oldPower != val && GetClass() == CLASS_ROGUE && IsPlayer())
+    {
+        static std::atomic<uint32> loggedRogueCombo{ 0 };
+        if (loggedRogueCombo.fetch_add(1) < 200)
+        {
+            Spell const* current = GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            TC_LOG_INFO("scripts.classic", "[rogue_combo] {} combo points {} -> {} (max {}), combo target {}, generic spell {}, update packet {}",
+                GetName(), oldPower, val, maxPower, GetClassicComboTarget().ToString(), current ? current->GetSpellInfo()->Id : 0, withPowerUpdate);
+        }
+    }
+
     // Classic 1.60: also send combo point changes as a power update (the official rogue sniff 70338 has type 4 power updates);
     // energize changes the power without one. The client shows them only on UnitData ClassicComboTarget (Spell::EffectEnergize)
-    if (power == POWER_COMBO_POINTS && IsPlayer() && oldPower != val)
+    // A gain from an energize (EnergizeBySpell passes withPowerUpdate false) keeps it that way: the energize log that follows tells the
+    // client the gain, and with the power update first the client counted the point twice in its combat text ("2 combo points" with one
+    // on the target frame, up to 6; RU Discord, Nursa, 11-22). Live sends no type 4 power update for a gain: 816 combo energize logs
+    // (Claw 1082, Rake 1822, 3029) and no power update in the 21 Nov 18:09 capture, 40 and none in the 20 Nov 15:40 one.
+    if (power == POWER_COMBO_POINTS && IsPlayer() && oldPower != val && (withPowerUpdate || val < oldPower))
         withPowerUpdate = true;
 
     // no points left, no combo target (finishers, resets, logout)
@@ -11712,6 +11982,11 @@ void Unit::ApplyAttackTimePercentMod(WeaponAttackType att, float val, bool apply
 
     UpdateAttackTimeField(att);
     m_attackTimer[att] = uint32(m_baseAttackSpeed[att] * m_modAttackSpeedPct[att] * remainingTimePct);
+
+    // WoW Forever: owner melee haste feeds the pet's hidden scaling aura
+    if (Player* playerOwner = ToPlayer())
+        if (Pet* pet = playerOwner->GetPet())
+            pet->RecalculateOwnerScalingAuras();
 }
 
 void Unit::ApplyCastTimePercentMod(float val, bool apply)
@@ -11728,6 +12003,11 @@ void Unit::ApplyCastTimePercentMod(float val, bool apply)
         ApplyPercentModUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::ModSpellHaste), -val, apply);
         ApplyPercentModUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::ModHasteRegen), -val, apply);
     }
+
+    // WoW Forever: owner spell haste feeds the pet's hidden scaling aura
+    if (Player* playerOwner = ToPlayer())
+        if (Pet* pet = playerOwner->GetPet())
+            pet->RecalculateOwnerScalingAuras();
 }
 
 void Unit::UpdateAuraForGroup()
@@ -12088,8 +12368,9 @@ void Unit::SetMeleeAnimKitId(uint16 animKitId)
                 if (dungeonEncounter)
                     loot->SetDungeonEncounterId(dungeonEncounter->ID);
 
-                if (uint32 lootid = creature->GetLootId())
-                    loot->FillLoot(lootid, LootTemplates_Creature, looter, !group, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter));
+                uint32 const lootid = creature->GetLootId();
+                if (!lootid || !loot->FillLoot(lootid, LootTemplates_Creature, looter, !group, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter)))
+                    loot->FillLooterAccessWithoutItems(looter, !group);   // money only: the looters still need their access
 
                 if (creature->GetLootMode() > 0)
                     loot->generateMoneyLoot(creature->GetCreatureDifficulty()->GoldMin, creature->GetCreatureDifficulty()->GoldMax);
@@ -12122,8 +12403,9 @@ void Unit::SetMeleeAnimKitId(uint16 animKitId)
 
                     Loot* loot = new Loot(creature->GetMap(), creature->GetGUID(), LOOT_CORPSE, dungeonEncounter ? group : nullptr);
 
-                    if (uint32 lootid = creature->GetLootId())
-                        loot->FillLoot(lootid, LootTemplates_Creature, looter, dungeonEncounter != nullptr, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter));
+                    uint32 const lootid = creature->GetLootId();
+                    if (!lootid || !loot->FillLoot(lootid, LootTemplates_Creature, looter, dungeonEncounter != nullptr, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), looter)))
+                        loot->FillLooterAccessWithoutItems(looter, dungeonEncounter != nullptr);   // money only
 
                     if (creature->GetLootMode() > 0)
                         loot->generateMoneyLoot(creature->GetCreatureDifficulty()->GoldMin, creature->GetCreatureDifficulty()->GoldMax);
@@ -12148,8 +12430,9 @@ void Unit::SetMeleeAnimKitId(uint16 animKitId)
                     if (dungeonEncounter)
                         loot->SetDungeonEncounterId(dungeonEncounter->ID);
 
-                    if (uint32 lootid = creature->GetLootId())
-                        loot->FillLoot(lootid, LootTemplates_Creature, tapper, true, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), tapper));
+                    uint32 const lootid = creature->GetLootId();
+                    if (!lootid || !loot->FillLoot(lootid, LootTemplates_Creature, tapper, true, false, creature->GetLootMode(), ItemBonusMgr::GetContextForPlayer(creature->GetMap()->GetMapDifficulty(), tapper)))
+                        loot->FillLooterAccessWithoutItems(tapper, true);   // money only
 
                     if (creature->GetLootMode() > 0)
                         loot->generateMoneyLoot(creature->GetCreatureDifficulty()->GoldMin, creature->GetCreatureDifficulty()->GoldMax);
@@ -12281,6 +12564,9 @@ void Unit::SetMeleeAnimKitId(uint16 animKitId)
             ai->OnHealthDepleted(attacker, true);
             ai->JustDied(attacker);
         }
+
+        // the AI's JustDied may have despawned the creature already, the hook then runs on an object that is out of the world
+        sScriptMgr->OnCreatureJustDied(creature, attacker);
 
         if (TempSummon * summon = creature->ToTempSummon())
         {
@@ -13289,6 +13575,11 @@ float Unit::MeleeSpellMissChance(Unit const* victim, WeaponAttackType attType, S
     float hitChance = resistMissChance - 100.0f;
     hitChance += attType == RANGED_ATTACK ? m_modRangedHitChance : m_modMeleeHitChance;
 
+    // WoW Forever's Summon Hawk has its hunter's tamed pet's hit (wowsims/forever, MIT, docs/evidence EV-0074): the higher of the hunter's
+    // melee and ranged hit, as the tamed pet's owner scaling aura gives it; the hunter's expertise does not reach it
+    if (Player const* hunter = GetSummonHawkHunter(this))
+        hitChance += std::max(hunter->m_modMeleeHitChance, hunter->m_modRangedHitChance) + hunter->GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE);
+
     // miss chance from auras after calculating skill based miss
     hitChance += GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE);
 
@@ -13406,6 +13697,21 @@ uint32 Unit::GetModelForForm(ShapeshiftForm form, uint32 spellId) const
         }
         default:
             break;
+    }
+
+    // Classic 1.60: with the 5-piece Embrace of the Viper (item set 162, its bonus Dream Venom 1291807) Cat Form is a serpent, its colour
+    // by race. Live displays (captures 12-01..12-08, druids with 1291807 in Cat Form): Night Elf 144058, Tauren 144057, Skyborne 144059
+    // (both sexes seen for Skyborne, so by race only). Skyborne Horde was not seen; it takes the Skyborne display (same race model).
+    if (form == FORM_CAT_FORM && HasAura(1291807))
+    {
+        switch (GetRace())
+        {
+            case RACE_NIGHTELF:         return 144058;
+            case RACE_TAUREN:           return 144057;
+            case RACE_SKYBORNE_ALLIANCE:
+            case RACE_SKYBORNE_HORDE:   return 144059;
+            default:                    break;
+        }
     }
 
     if (Player const* player = ToPlayer())
@@ -13946,11 +14252,11 @@ bool Unit::UpdatePosition(float x, float y, float z, float orientation, bool tel
     if (IsFalling())
         RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags2::Falling);
 
-    bool isInWater = IsInWater();
-    if (!IsFalling() || isInWater || IsFlying())
+    bool isSwimming = IsSwimmingOrSubmerged();
+    if (!IsFalling() || isSwimming || IsFlying())
         RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags2::Ground);
 
-    if (isInWater)
+    if (isSwimming)
         RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags2::Swimming);
 
     return (relocated || turn);
@@ -13987,14 +14293,20 @@ int32 Unit::RewardClassicRage(float damage, bool attacker)
     return ModifyPower(POWER_RAGE, int32(addRage * 10), false);
 }
 
-// Classic 1.60 (vanilla) combat table: weapon skill of an attack. Players: skill of the weapon (with bonuses), feral forms and
-// creatures: the maximum for the level (5 per level)
+// Classic 1.60 (vanilla) combat table: weapon skill of an attack. Players: skill of the weapon (with bonuses), feral forms: the
+// Feral Combat skill; creatures: the maximum for the level (5 per level)
 int32 Unit::GetClassicWeaponSkill(WeaponAttackType attType, Unit const* victim) const
 {
     if (Player const* player = ToPlayer())
     {
+        // Classic 1.60: cat and bear attacks use the druid's Feral Combat skill, which rises like a weapon skill (live)
         if (player->IsInFeralForm())
+        {
+            if (attType == BASE_ATTACK)
+                if (int32 value = player->GetSkillValue(SKILL_FERAL_COMBAT_CLASSIC))
+                    return value;
             return GetMaxSkillValueForLevel(victim);
+        }
 
         uint32 skill = SKILL_UNARMED;
         if (Item const* weapon = player->GetWeaponForAttack(attType, true))

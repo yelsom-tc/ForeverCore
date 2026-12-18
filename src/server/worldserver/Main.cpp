@@ -334,7 +334,12 @@ int main(int argc, char** argv)
 
     std::shared_ptr<Realm const> realm = sRealmList->GetCurrentRealm();
     if (!realm)
+    {
+        // without this line the server closed with no word at all (Discord 6 Dec)
+        TC_LOG_ERROR("server.worldserver", "Realm ID {} (RealmID in worldserver.conf) was not loaded from auth.realmlist: the row is missing, its flag is 3 "
+            "(rows with flag 3 are skipped) or none of its addresses resolve. Check SELECT id, name, address, flag, gamebuild FROM realmlist;", realmId);
         return 1;
+    }
 
     PruneCrashFiles(5);
 
@@ -469,6 +474,12 @@ int main(int argc, char** argv)
     WorldPackets::Auth::EnterEncryptedMode::ShutdownEncryption();
 
     sLog->SetSynchronous();
+
+    // Save and log out every player now, while scripts and modules are all still loaded: OnShutdown tears some of them down
+    // (the bot module stops its bots there), and a logout that ran after that, in the network handle below, could lose the save.
+    // (Shutdown order as in Everlake's core.)
+    sWorld->KickAll();
+    sWorld->UpdateSessions(1);
 
     sScriptMgr->OnShutdown();
 

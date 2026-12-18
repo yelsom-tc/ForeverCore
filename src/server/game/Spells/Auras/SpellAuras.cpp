@@ -155,7 +155,11 @@ void AuraApplication::_InitFlags(Unit* caster, uint32 effMask)
         return GetEffectsToApply() & (1 << effect->GetEffIndex()) && Aura::EffectTypeNeedsSendingAmount(effect->GetAuraType());
     };
 
+    // WoW Forever: owner-power-scaling auras (pet scaling passives) don't carry
+    // SPELL_ATTR8_AURA_POINTS_ON_CLIENT in their data — mark them scalable so BuildUpdatePacket
+    // ships effect Points, which the client needs to display inherited amounts
     if (GetBase()->GetSpellInfo()->HasAttribute(SPELL_ATTR8_AURA_POINTS_ON_CLIENT)
+        || GetBase()->GetSpellInfo()->HasAttribute(SPELL_ATTR4_OWNER_POWER_SCALING)
         || std::ranges::any_of(GetBase()->GetAuraEffects(), effectNeedsAmount))
         _flags |= AFLAG_SCALABLE;
 }
@@ -253,6 +257,18 @@ void AuraApplication::BuildUpdatePacket(WorldPackets::Spells::AuraInfo& auraInfo
     auraData.SpellID = aura->GetId();
     auraData.Visual = aura->GetSpellVisual();
     auraData.Flags = GetFlags();
+    // Paladin auras (Devotion, Retribution, Concentration, the resistance auras...): the 1.60 client lights a paladin aura bar
+    // button when the aura carries flag 0x2 (AFLAG_POSITIVE here), which it reads as "cast by me". Every helpful aura has that
+    // bit, so another paladin's party aura lit the matching button on our own bar. For these auras the self cast bit is worked
+    // out from the caster guid sent with this update, and 0x2 is only kept on our own. The buff icon does not use 0x2.
+    // Thanks to shenkai4257 (shenkai4257/TC-Forever 85ae24a5), narrowed here to paladin area auras.
+    if (aura->GetSpellInfo()->SpellFamilyName == SPELLFAMILY_PALADIN && aura->GetSpellInfo()->HasAreaAuraEffect())
+    {
+        if (aura->GetCasterGUID().IsUnit() && aura->GetCasterGUID() == GetTarget()->GetGUID())
+            auraData.Flags |= AFLAG_SELF_CAST;
+        else
+            auraData.Flags &= ~uint16(AFLAG_SELF_CAST | AFLAG_POSITIVE);
+    }
     if (aura->GetType() != DYNOBJ_AURA_TYPE && aura->GetMaxDuration() > 0 && !aura->GetSpellInfo()->HasAttribute(SPELL_ATTR5_DO_NOT_DISPLAY_DURATION))
         auraData.Flags |= AFLAG_DURATION;
 
@@ -1186,12 +1202,17 @@ bool Aura::CanBeSaved() const
     if (GetCasterGUID() != GetOwner()->GetGUID())
     {
         // owner == caster for area auras, check for possible bad data in DB
+        // An aura that an area-targeted spell put on each unit it hit (Mother's Milk 16468, group buffs like Arcane Brilliance) is the
+        // owner's own aura with a caster elsewhere, like any single-target debuff or buff from another unit, and survives a logout as
+        // on live. Leaving those out took Mother's Milk off on logout, so Ragged John could never milk the player (Mother's Milk 4866,
+        // _barselon_ 12-04; milkrelog-1212: a creature-cast 16468 was gone after a relog). Only area aura effects, which their caster
+        // keeps applying, stay unsaved.
         for (SpellEffectInfo const& spellEffectInfo : GetSpellInfo()->GetEffects())
         {
             if (!spellEffectInfo.IsEffect())
                 continue;
 
-            if (spellEffectInfo.IsTargetingArea() || spellEffectInfo.IsAreaAuraEffect())
+            if (spellEffectInfo.IsAreaAuraEffect())
                 return false;
         }
 
@@ -1217,6 +1238,14 @@ bool Aura::IsSingleTargetWith(Aura const* aura) const
 {
     // Same spell?
     if (GetSpellInfo()->IsRankOf(aura->GetSpellInfo()))
+        return true;
+
+    // Classic 1.60: most class spells have no rank chain in the client data (SkillLineAbility.SupercedesSpell is empty), so two ranks
+    // of a single target spell (Hunter's Mark 1130 / 14325) are told apart by IsRankOf; the ranks share their spell family and flags
+    SpellInfo const* mine = GetSpellInfo();
+    SpellInfo const* other = aura->GetSpellInfo();
+    if (mine->SpellFamilyName && mine->SpellFamilyName == other->SpellFamilyName && mine->SpellFamilyFlags
+        && !(mine->SpellFamilyFlags ^ other->SpellFamilyFlags) && mine->IsSingleTarget() && other->IsSingleTarget())
         return true;
 
     SpellSpecificType spec = GetSpellInfo()->GetSpellSpecific();
@@ -2092,6 +2121,10 @@ float Aura::CalcProcChance(SpellProcEntry const& procEntry, ProcEventInfo& event
         // ClassicVersusBonus.h). The enemy is the unit the wearer hit, or the one that hit the wearer.
         Unit* enemy = eventInfo.GetActor() == caster ? eventInfo.GetActionTarget() : eventInfo.GetActor();
         chance *= sSpellMgr->GetClassicVersusFactor(GetId(), ClassicVersusBonus::Kind::ProcChance, enemy);
+        // Classic 1.60: "Attacks against Furbolg have a chance to deal 105 Nature damage" (Scented Runewood Brooch): against anyone else
+        // it never procs (spell_versus_bonus kind 3)
+        if (sSpellMgr->IsClassicVersusProcExcluded(GetId(), enemy))
+            chance = 0.0f;
 
         // apply chance modifer aura, applies also to ppm chance (see improved judgement of light spell)
         if (Player* modOwner = caster->GetSpellModOwner())
@@ -2154,7 +2187,7 @@ void Aura::_DeleteRemovedApplications()
 
 void Aura::LoadScripts()
 {
-    sScriptMgr->CreateAuraScripts(m_spellInfo->Id, m_loadedScripts, this);
+    sScriptMgr->CreateAuraScripts(m_spellInfo, m_loadedScripts, this);
     for (AuraScript* script : m_loadedScripts)
     {
         TC_LOG_DEBUG("spells", "Aura::LoadScripts: Script `{}` for aura `{}` is loaded now", script->GetScriptName(), m_spellInfo->Id);

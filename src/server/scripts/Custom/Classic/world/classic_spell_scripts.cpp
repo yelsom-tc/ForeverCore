@@ -35,6 +35,7 @@
 #include "Item.h"
 #include "ItemTemplate.h"
 #include "Map.h"
+#include "MapManager.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "PhasingHandler.h"
@@ -52,6 +53,7 @@
 #include "Unit.h"
 #include "World.h"
 #include "WorldSession.h"
+#include <any>
 #include <mutex>
 #include <unordered_map>
 
@@ -96,6 +98,8 @@ static std::unordered_map<uint32, ClassicGroundAreaDamage> const ClassicGroundAr
 
 class classic_spell_ground_area_damage : public AuraScript
 {
+    static constexpr uint32 SPELL_DRUID_GENESIS = 1223081;
+
     bool Validate(SpellInfo const* spellInfo) override
     {
         return ClassicGroundAreaDamages.contains(spellInfo->Id);
@@ -138,6 +142,12 @@ class classic_spell_ground_area_damage : public AuraScript
             float modifiedDamage = float(damage) * caster->SpellDamagePctDone(target, spellInfo, DOT, spellInfo->GetEffect(EFFECT_2));
             if (Player* modOwner = caster->GetSpellModOwner())
                 modOwner->ApplySpellMod(spellInfo, SpellModOp::PeriodicHealingAndDamage, modifiedDamage);
+            // Genesis 1223081 effect 1 (live hotfix push 114405): a percent mod of the direct damage op on Hurricane (class mask 0x400000),
+            // which these ticks never read, so Hurricane kept its damage (WoW Forever 71139, Nov 25: "Genesis was not increasing the damage
+            // of Hurricane"). Only Genesis is read here: talents that mod both ops would count twice with the whole direct op. From Everlake
+            // (buildthehomelab/wow-trinitycore-everlake acedfc2a, GPL-3.0), with thanks.
+            if (AuraEffect const* genesis = caster->GetAuraEffect(SPELL_DRUID_GENESIS, EFFECT_1); genesis && genesis->IsAffectingSpell(spellInfo))
+                AddPct(modifiedDamage, genesis->GetAmount());
             damage = int32(std::max(modifiedDamage, 0.0f));
 
             damage = target->SpellDamageBonusTaken(caster, spellInfo, damage, DOT);
@@ -1167,6 +1177,85 @@ class classic_spell_legacy_boss_celebration_buff : public AuraScript
     }
 };
 
+// 16609 Warchief's Blessing, 460939 Might of Stormwind, 22888 Rallying Cry of the Dragonslayer. WoW Forever hotfix of 9 December 2026:
+// "now affect players in all capital cities (Orgrimmar, Undercity, Thunder Bluff, Stormwind, Ironforge, and Darnassus)" and "Warchief's
+// Blessing and Might of Stormwind no longer affect players in Durotar, The Barrens, Elwynn Forest, Westfall, or Redridge Mountains".
+// The client spells hit every ally of the caster within 50000 yards (the whole continent). Now a cast from inside a capital buffs the
+// caster's allies in the capitals of its own continent and, through the other continent's map thread, those in the capitals there; a
+// cast from anywhere else (the heralds at the Crossroads and Razor Hill, the Stormwind Criers in Goldshire, Lakeshire, Sentinel Hill)
+// buffs nobody.
+class classic_spell_capital_world_buff : public SpellScript
+{
+    static bool IsCapitalZone(uint32 zoneId)
+    {
+        switch (zoneId)
+        {
+            case 1637:  // Orgrimmar
+            case 1497:  // Undercity
+            case 1638:  // Thunder Bluff
+            case 1519:  // Stormwind City
+            case 1537:  // Ironforge
+            case 1657:  // Darnassus
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void FilterTargets(std::list<WorldObject*>& targets)
+    {
+        if (!IsCapitalZone(GetCaster()->GetZoneId()))
+        {
+            targets.clear();
+            return;
+        }
+
+        targets.remove_if([](WorldObject const* target) { return !target->IsPlayer() || !IsCapitalZone(target->GetZoneId()); });
+    }
+
+    void BuffOtherContinent()
+    {
+        // only the announcer's cast (Thrall, Mattingly, Saurfang, Afrasiabi...), not the Rallying Call traps (179557, 179560) that
+        // recast it on everyone walking by while they stand
+        WorldObject const* caster = GetCaster();
+        if (!caster->IsCreature() || !IsCapitalZone(caster->GetZoneId()))
+            return;
+
+        uint32 otherMapId;
+        switch (caster->GetMapId())
+        {
+            case 0: otherMapId = 1; break;
+            case 1: otherMapId = 0; break;
+            default: return;
+        }
+
+        Map* otherMap = sMapMgr->FindMap(otherMapId, 0);
+        FactionTemplateEntry const* casterFaction = caster->GetFactionTemplateEntry();
+        if (!otherMap || !casterFaction)
+            return;
+
+        // runs on the other map's own thread (Map::DelayedUpdate)
+        otherMap->AddFarSpellCallback([spellId = GetSpellInfo()->Id, casterFaction](Map* map)
+        {
+            map->DoOnPlayers([&](Player* player)
+            {
+                if (!player->IsAlive() || !IsCapitalZone(player->GetZoneId()))
+                    return;
+                FactionTemplateEntry const* playerFaction = player->GetFactionTemplateEntry();
+                if (!playerFaction || !casterFaction->IsFriendlyTo(playerFaction))
+                    return;
+                player->AddAura(spellId, player);
+            });
+        });
+    }
+
+    void Register() override
+    {
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(classic_spell_capital_world_buff::FilterTargets, EFFECT_ALL, TARGET_UNIT_SRC_AREA_ALLY);
+        AfterCast += SpellCastFn(classic_spell_capital_world_buff::BuffOtherContinent);
+    }
+};
+
 // 1225469 - Dedicated Study (Legacy, Professions tree 1187), a castable spell: "Increases your skill by 1 in your lowest tradeskill among
 // your Primary and Secondary tradeskills. If you have already reached 300 skill in your two current Primary Tradeskills and all three
 // Secondary Tradeskills, you will gain $s1 of a random Elemental Essence."
@@ -1653,8 +1742,12 @@ class classic_spell_pal_consecration_tick : public SpellScript
 };
 
 // 15286 - Vampiric Embrace (vanilla, VMaNGOS UnitAuraProcHandler): a debuff on the enemy. Shadow damage the priest deals to it
-// heals the priest's party (15290, the priest included) for 20% of the damage. The retail script treated it as a self buff and
-// made the debuffed enemy cast the heal.
+// heals the priest's party (15290, the priest included) for effect 0's share of the damage. The retail script treated it as a self buff
+// and made the debuffed enemy cast the heal.
+// WoW Forever hotfix of 16 Nov 2026 (live push 114093): "causes all party members to be healed for $s1% of any Shadow spell damage you
+// deal ... You receive $s2% increased healing on yourself from this effect." Effect 0 went from 20 to 10 and a new effect 1 (record
+// 1372611) carries 100: the priest heals for twice the party's share. The priest's raise rides on the heal's cast as its custom value
+// (classic_spell_pri_vampiric_embrace_heal). Credit: Everlake (buildthehomelab, GPL-3) ported the hotfix first.
 // WoW Forever: Spirit Tap 15270 "Gives you a $m1% chance ... after killing a non-trivial target or when an enemy afflicted by your Vampiric
 // Embrace dies": the second part has no proc flag, so when the debuffed enemy dies, a priest with the talent gets 15271 without a roll,
 // whoever made the kill (tooltip; wowsims/forever, MIT, sim/priest/talents_shadow.go; no log reading).
@@ -1693,6 +1786,11 @@ class classic_spell_pri_vampiric_embrace : public AuraScript
 
         CastSpellExtraArgs args(aurEff);
         args.AddSpellMod(SPELLVALUE_BASE_POINT0, heal);
+        // the custom value is read back as the same type (SpellEffectValue, a double): it was stored as AuraEffect::GetAmount's double
+        // and read as int32, a std::any_cast that never matches, so the priest got the party's share without the raise (trevaine,
+        // 12-05: "the 100% increase value that the priest is supposed to receive is missing")
+        if (AuraEffect const* selfBonus = GetAura()->GetEffect(EFFECT_1); selfBonus && selfBonus->GetAmount() > 0)
+            args.SetCustomArg(SpellEffectValue(selfBonus->GetAmount()));
         priest->CastSpell(priest, SPELL_VAMPIRIC_EMBRACE_HEAL, args);
     }
 
@@ -1701,6 +1799,25 @@ class classic_spell_pri_vampiric_embrace : public AuraScript
         DoCheckProc += AuraCheckProcFn(classic_spell_pri_vampiric_embrace::CheckProc);
         OnEffectProc += AuraEffectProcFn(classic_spell_pri_vampiric_embrace::HandleProc, EFFECT_0, SPELL_AURA_DUMMY);
         AfterEffectRemove += AuraEffectRemoveFn(classic_spell_pri_vampiric_embrace::HandleRemove, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
+    }
+};
+
+// 15290 - Vampiric Embrace (heal): heals the priest's party for the share 15286 puts in its base points. The priest, who casts it, gets
+// that share raised by the percent 15286's effect 1 passes along as the cast's custom value (live 100: twice the share).
+class classic_spell_pri_vampiric_embrace_heal : public SpellScript
+{
+    void HandleHeal(SpellEffIndex /*effIndex*/)
+    {
+        if (GetHitUnit() != GetCaster())
+            return;
+
+        if (SpellEffectValue const* selfBonusPct = std::any_cast<SpellEffectValue>(&GetSpell()->m_customArg))
+            SetEffectValue(GetEffectValue() + CalculatePct(GetEffectValue(), *selfBonusPct));
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(classic_spell_pri_vampiric_embrace_heal::HandleHeal, EFFECT_0, SPELL_EFFECT_HEAL);
     }
 };
 
@@ -1868,7 +1985,9 @@ class classic_spell_item_fatal_wound : public SpellScript
 // Drain Life 16414 and Corpse Eater 1299869 (health leech) and Smite 1299631 against Undead, Lightning Bolt 1292851 against Mechanical,
 // Holy Cleaver 1293787 against Undead and boars ("Swine"), Blazewind Blast 1282503 against wolves. Blazewind Blast's tooltip also names
 // Worgen, who are humanoids with no family to tell them apart, so only wolves get it (wowsims/forever, MIT, tools/database/overrides/
-// spell_overrides.go, VersusBonuses).
+// spell_overrides.go, VersusBonuses). Raid weapons from the same list: Soulrip 1307288 (Soulrip Staff) against Undead, Light in the Dark
+// 1307940 (Abysswalker Greathammer) against Undead and Demons, Skyshatter 1307696 (Secare'alas) against Dragonkin, Rotcleaver 1306622
+// against Undead. The "Plants" and "Winged enemies" of the last two are no creature type or family, so they get nothing.
 class classic_spell_item_versus_bonus : public SpellScript
 {
     static bool IsFamily(Unit const* victim, CreatureFamily family)
@@ -1884,7 +2003,13 @@ class classic_spell_item_versus_bonus : public SpellScript
             case 16414:   // Drain Life
             case 1299869: // Corpse Eater
             case 1299631: // Smite
+            case 1307288: // Soulrip
+            case 1306622: // Rotcleaver
                 return victim->GetCreatureType() == CREATURE_TYPE_UNDEAD;
+            case 1307940: // Light in the Dark
+                return victim->GetCreatureType() == CREATURE_TYPE_UNDEAD || victim->GetCreatureType() == CREATURE_TYPE_DEMON;
+            case 1307696: // Skyshatter
+                return victim->GetCreatureType() == CREATURE_TYPE_DRAGONKIN;
             case 1292851: // Lightning Bolt
                 return victim->GetCreatureType() == CREATURE_TYPE_MECHANICAL;
             case 1293787: // Holy Cleaver
@@ -2091,6 +2216,41 @@ class classic_spell_item_moonshadow_stave : public AuraScript
     {
         DoCheckProc += AuraCheckProcFn(classic_spell_item_moonshadow_stave::CheckProc);
         OnEffectProc += AuraEffectProcFn(classic_spell_item_moonshadow_stave::HandleProc, EFFECT_0, SPELL_AURA_DUMMY);
+    }
+};
+
+// 1308128 - Prism of Duality (trinket 278304): "Chance on harmful spellcast to deal $1308132s1 Nature or Arcane damage." The aura is a
+// dummy that fired nothing; this fires Nature 1308131 or Arcane 1308132 at the target, one in two each. The spell_proc row sets 2.8 a
+// minute on damaging harmful spells (wowsims/forever, MIT, b493565a7). Its "times as much damage to Elves" is left out: elves are no
+// creature type or family the server knows.
+class classic_spell_item_prism_of_duality : public AuraScript
+{
+    static constexpr uint32 SPELL_PRISM_NATURE = 1308131;
+    static constexpr uint32 SPELL_PRISM_ARCANE = 1308132;
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_PRISM_NATURE, SPELL_PRISM_ARCANE });
+    }
+
+    bool CheckProc(ProcEventInfo& eventInfo)
+    {
+        Spell const* procSpell = eventInfo.GetProcSpell();
+        Unit* target = eventInfo.GetActionTarget();
+        return procSpell && !procSpell->IsTriggered() && target && target != eventInfo.GetActor();
+    }
+
+    void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
+    {
+        PreventDefaultAction();
+        eventInfo.GetActor()->CastSpell(eventInfo.GetActionTarget(), urand(0, 1) ? SPELL_PRISM_NATURE : SPELL_PRISM_ARCANE,
+            CastSpellExtraArgs(aurEff));
+    }
+
+    void Register() override
+    {
+        DoCheckProc += AuraCheckProcFn(classic_spell_item_prism_of_duality::CheckProc);
+        OnEffectProc += AuraEffectProcFn(classic_spell_item_prism_of_duality::HandleProc, EFFECT_0, SPELL_AURA_DUMMY);
     }
 };
 
@@ -2407,7 +2567,17 @@ class classic_spell_undead_touch_of_the_grave : public AuraScript
     bool CheckProc(AuraEffect const* /*aurEff*/, ProcEventInfo& eventInfo)
     {
         Unit* target = eventInfo.GetActionTarget();
-        return target && target != GetTarget() && target->IsAlive() && GetTarget()->IsValidAttackTarget(target);
+        if (!target || target == GetTarget() || !target->IsAlive() || !GetTarget()->IsValidAttackTarget(target))
+            return false;
+
+        // "Your spells and attacks": a spell the client marks "not an attack" (Distract, Pick Pocket) is neither, so it drains nothing; the
+        // drain put a Distracted or pickpocketed mob in combat with the hidden rogue (Discord 12-07, dmnyks)
+        if (SpellInfo const* spellInfo = eventInfo.GetSpellInfo())
+            if (spellInfo->HasAttribute(SPELL_ATTR6_NOT_AN_ATTACK))
+                return false;
+
+        // Blizzard, hotfix of 1 December 2026: no longer activates on targets affected by breakable crowd control or roots (Frost Nova)
+        return !target->HasRootAura() && !target->HasBreakableByDamageCrowdControlAura();
     }
 
     void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
@@ -2719,6 +2889,26 @@ class classic_spell_cleave_melee_reach : public SpellScript
     }
 };
 
+// 1321560 - Siphon the Grave (4-piece bonus of item set 2133): "When your Mana falls below 15%, restore 200 Mana over 10 sec. May only
+// occur once every 5 min." The data gives it a cast-successful proc with a 5 minute proc cooldown, and the 15% is only the effect's
+// value: with no check the bonus fired on the first spell cast at any mana (Discord, Vondragon, 2026-11-23: it came up on Lightning
+// Shield and Flametongue Weapon at full mana, and then sat on its 5 minute cooldown when the mana really ran low).
+class classic_spell_item_siphon_the_grave : public AuraScript
+{
+    bool CheckProc(AuraEffect const* aurEff, ProcEventInfo& /*eventInfo*/)
+    {
+        Unit const* wearer = GetTarget();
+        if (wearer->GetMaxPower(POWER_MANA) <= 0)
+            return false;
+        return wearer->GetPowerPct(POWER_MANA) < float(aurEff->GetAmount());
+    }
+
+    void Register() override
+    {
+        DoCheckEffectProc += AuraCheckEffectProcFn(classic_spell_item_siphon_the_grave::CheckProc, EFFECT_0, SPELL_AURA_PROC_TRIGGER_SPELL);
+    }
+};
+
 // 1258773 - Testing the Wells (Forever quest 92742, Westfall): the Well Testing Kit 254545 casts a dummy on a "nearby entry" target that
 // nothing in the data names, so every use failed with an invalid target and the two water samples could never be had (Discord
 // 2026-11-09). The target is the caster now (SpellMgr::LoadSpellInfoCorrections); next to a well the kit gives that well's sample.
@@ -2882,8 +3072,116 @@ protected:
 };
 
 
+// 1306410 - Restore Mathystral Amulet (Mathystral Amulet Fragment 279276): "Combine 20 Mathystral Amulet Fragments into a restored
+// Mathystral Amulet." The client spell is a bare dummy with no reagent, so using a fragment did nothing and the amulet 279277, which
+// summons Baron Marinous at the Fathom Stone, could not be made. The cast needs 20 fragments and room for the amulet, then trades them
+// for it, the fragments going once the amulet is in the bags. Credit: Everlake (buildthehomelab, GPL-3) found it first.
+class classic_spell_item_restore_mathystral_amulet : public SpellScript
+{
+    static constexpr uint32 ITEM_MATHYSTRAL_AMULET_FRAGMENT = 279276;
+    static constexpr uint32 ITEM_MATHYSTRAL_AMULET = 279277;
+    static constexpr uint32 FRAGMENTS_NEEDED = 20;
+
+    SpellCastResult CheckCast()
+    {
+        Player* player = GetCaster()->ToPlayer();
+        if (!player || !player->HasItemCount(ITEM_MATHYSTRAL_AMULET_FRAGMENT, FRAGMENTS_NEEDED))
+            return SPELL_FAILED_REAGENTS;
+
+        ItemPosCountVec dest;
+        if (player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, ITEM_MATHYSTRAL_AMULET, 1) != EQUIP_ERR_OK)
+            return SPELL_FAILED_DONT_REPORT;
+        return SPELL_CAST_OK;
+    }
+
+    void HandleAfterCast()
+    {
+        Player* player = GetCaster()->ToPlayer();
+        if (!player || !player->HasItemCount(ITEM_MATHYSTRAL_AMULET_FRAGMENT, FRAGMENTS_NEEDED))
+            return;
+
+        if (player->AddItem(ITEM_MATHYSTRAL_AMULET, 1))
+            player->DestroyItemCount(ITEM_MATHYSTRAL_AMULET_FRAGMENT, FRAGMENTS_NEEDED, true);
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(classic_spell_item_restore_mathystral_amulet::CheckCast);
+        AfterCast += SpellCastFn(classic_spell_item_restore_mathystral_amulet::HandleAfterCast);
+    }
+};
+
+// 1309550 - Claymore of Two Moons 280080: "Your attacks have a chance to Wax, dealing 189 Arcane damage or Wane, granting 40 Strength
+// for 10s." The equip aura is a dummy naming neither spell, so it did nothing. Each proc casts Waxing Moon 1319378 at the target or puts
+// up Waning Moon 1319382, one in two each, never both, at 1.35 a minute on landed melee hits (spell_proc row in 2026_11_24_58;
+// wowsims/forever, MIT, docs/evidence EV-0163, Warcraft Logs of four wearers). Credit: Everlake (buildthehomelab, GPL-3) found it first.
+class classic_spell_item_claymore_of_two_moons : public AuraScript
+{
+    static constexpr uint32 SPELL_WAXING_MOON = 1319378;
+    static constexpr uint32 SPELL_WANING_MOON = 1319382;
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_WAXING_MOON, SPELL_WANING_MOON });
+    }
+
+    void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
+    {
+        PreventDefaultAction();
+        Unit* wearer = GetTarget();
+        Unit* enemy = eventInfo.GetActionTarget();
+        if (enemy && enemy != wearer && roll_chance(50))
+            wearer->CastSpell(enemy, SPELL_WAXING_MOON, CastSpellExtraArgs(aurEff));
+        else
+            wearer->CastSpell(wearer, SPELL_WANING_MOON, CastSpellExtraArgs(aurEff));
+    }
+
+    void Register() override
+    {
+        OnEffectProc += AuraEffectProcFn(classic_spell_item_claymore_of_two_moons::HandleProc, EFFECT_0, SPELL_AURA_DUMMY);
+    }
+};
+
+// 1239173 - Permanent Feign Death (the Forever corpses on Zephras Isle: Tower Watchman, Al'Aketh Attacker, Slain Fledgling)
+// Its only effect is a stun aura, so nothing laid the creature down: it stood stunned. Like 29266 and 96733, it now shows the
+// creature as dead (fake dead + feign death flags), keeps it out of fights and passive while the aura is up.
+class classic_spell_gen_permanent_feign_death_stun : public AuraScript
+{
+    void HandleEffectApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/) const
+    {
+        Unit* target = GetTarget();
+        target->SetUnitFlag3(UNIT_FLAG3_FAKE_DEAD);
+        target->SetUnitFlag2(UNIT_FLAG2_FEIGN_DEATH);
+        target->SetUnitFlag(UNIT_FLAG_PREVENT_EMOTES_FROM_CHAT_TEXT);
+        target->SetImmuneToAll(true);
+
+        if (Creature* creature = target->ToCreature())
+            creature->SetReactState(REACT_PASSIVE);
+    }
+
+    void HandleEffectRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/) const
+    {
+        Unit* target = GetTarget();
+        target->RemoveUnitFlag3(UNIT_FLAG3_FAKE_DEAD);
+        target->RemoveUnitFlag2(UNIT_FLAG2_FEIGN_DEATH);
+        target->RemoveUnitFlag(UNIT_FLAG_PREVENT_EMOTES_FROM_CHAT_TEXT);
+        target->SetImmuneToAll(false);
+
+        if (Creature* creature = target->ToCreature())
+            creature->InitializeReactState();
+    }
+
+    void Register() override
+    {
+        OnEffectApply += AuraEffectApplyFn(classic_spell_gen_permanent_feign_death_stun::HandleEffectApply, EFFECT_0, SPELL_AURA_MOD_STUN, AURA_EFFECT_HANDLE_REAL);
+        OnEffectRemove += AuraEffectRemoveFn(classic_spell_gen_permanent_feign_death_stun::HandleEffectRemove, EFFECT_0, SPELL_AURA_MOD_STUN, AURA_EFFECT_HANDLE_REAL);
+    }
+};
+
 void AddSC_classic_spell_scripts()
 {
+    RegisterSpellScript(classic_spell_item_restore_mathystral_amulet);
+    RegisterSpellScript(classic_spell_item_claymore_of_two_moons);
     RegisterSpellScript(classic_spell_sha_windfury_weapon);
     RegisterSpellScript(classic_spell_proc_chance_from_effect);
     RegisterSpellScript(classic_spell_warr_gore_drinker);
@@ -2895,7 +3193,9 @@ void AddSC_classic_spell_scripts()
     new classic_unit_tigers_fury();
     new classic_unit_unflinching_morale();
     RegisterSpellScript(classic_spell_pri_vampiric_embrace);
+    RegisterSpellScript(classic_spell_pri_vampiric_embrace_heal);
     RegisterSpellScript(classic_spell_item_moonshadow_stave);
+    RegisterSpellScript(classic_spell_item_prism_of_duality);
     RegisterSpellScript(classic_spell_item_argent_defender);
     RegisterSpellScript(classic_spell_item_fatal_wound);
     RegisterSpellScript(classic_spell_item_versus_bonus);
@@ -2923,10 +3223,14 @@ void AddSC_classic_spell_scripts()
     RegisterSpellScript(classic_spell_legacy_second_home);
     RegisterSpellScript(classic_spell_legacy_second_home_location);
     RegisterSpellScript(classic_spell_legacy_boss_celebration_buff);
+    RegisterSpellScript(classic_spell_capital_world_buff);
     RegisterSpellScript(classic_spell_profession_certification);
     RegisterSpellScript(classic_spell_executors_motivator);
     RegisterSpellScriptWithArgs(classic_spell_skyborne_racial_focus, "classic_spell_skyborne_read_ley_line", 2246, 1259691, 1271952, 100, true);
-    RegisterSpellScriptWithArgs(classic_spell_skyborne_racial_focus, "classic_spell_skyborne_skysight", 2271, 1270893, 0, 30, false);
+    // Skysight also gives Elemental Convergence 1271953 itself next to the convergence: the trap 616510 (2026_10_02_03) picks one player
+    // every 5 s, so with two players at the spot only the first ever got it and The Gift of Skysight 92598 never counted for the other
+    // (Discord co-op post, 11-23). Read Ley Line already does the same with Leyline Convergence.
+    RegisterSpellScriptWithArgs(classic_spell_skyborne_racial_focus, "classic_spell_skyborne_skysight", 2271, 1270893, 1271953, 30, false);
     RegisterSpellScript(classic_spell_innervate_replaces_energized);
     RegisterSpellScript(classic_spell_warl_immolate);
     RegisterSpellScript(classic_spell_hun_taming_rod);
@@ -2953,4 +3257,6 @@ void AddSC_classic_spell_scripts()
     RegisterSpellScript(classic_spell_shadow_storm_min_range);
     RegisterSpellScript(classic_spell_cleave_melee_reach);
     RegisterSpellScript(classic_spell_quest_testing_the_wells);
+    RegisterSpellScript(classic_spell_item_siphon_the_grave);
+    RegisterSpellScript(classic_spell_gen_permanent_feign_death_stun);
 }

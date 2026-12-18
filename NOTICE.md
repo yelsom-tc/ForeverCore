@@ -41,7 +41,7 @@ redistributing. Source files of the module do not carry per-file headers; this n
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Changed: only the records we lacked or had different were picked and
   converted to our database tables.
 - Live WoW Forever quest data (quest order, givers and turn-ins) in `sql/custom/world/2026_11_12_15_*.sql`, `2026_11_13_86_*.sql`,
-  `2026_11_13_87_*.sql`, `2026_11_14_97_*.sql`, `2026_11_16_96_*.sql`, `2026_11_18_97_*.sql`, `2026_11_19_97_*.sql` and `2026_11_20_95_*.sql`: from [Questie](https://github.com/Questie/QuestieDB) (Questie team, GPL-3.0), its Forever corrections and
+  `2026_11_13_87_*.sql`, `2026_11_14_97_*.sql`, `2026_11_16_96_*.sql`, `2026_11_18_97_*.sql`, `2026_11_19_97_*.sql`, `2026_11_20_95_*.sql`, `2026_11_22_39_*.sql`, `2026_11_22_40_*.sql`, `2026_11_22_41_*.sql`, `2026_11_23_12_*.sql`, `2026_11_24_13_*.sql`, `2026_11_26_13_*.sql`, `2026_11_27_13_*.sql`, `2026_11_28_13_*.sql` and `2026_11_28_14_*.sql`: from [Questie](https://github.com/Questie/QuestieDB) (Questie team, GPL-3.0), its Forever corrections and
   play traces. Changed: converted to our database tables, only where ours lacked it.
 - Live WoW Forever world data (quest records, object templates, vendor items, trainer levels) in
   `sql/custom/world/2026_11_12_14_*.sql`, `2026_11_13_88_*.sql`, `2026_11_13_90_*.sql`, `2026_11_14_96_*.sql`, `2026_11_15_96_*.sql`, `2026_11_17_81_*.sql`,
@@ -55,6 +55,20 @@ redistributing. Source files of the module do not carry per-file headers; this n
   (www.wowhead.com/forever), drop counts over kills from its NPC pages. Changed: written as our own loot rows with the measured chance.
 - Trainer lists in `sql/custom/world/2026_11_21_54_world_forever_wowhead_trainers_1121.sql`: Wowhead's WoW Forever database
   (www.wowhead.com/forever), the spells, prices and skill levels on its trainer pages. Changed: written as our own trainer rows.
+- Trying Times and Bring Back a Bang in `sql/custom/world/2026_11_22_34_world_forever_wetlands_quests_and_markers.sql`: quest records
+  from [Efficient Games](https://efficient.games) (EG Link, CC BY 4.0), givers from QuestieDB's Forever traces (GPL-3.0), and the egg and
+  explosives spawns and loot from Everlake's world data (buildthehomelab/wow-everlake-world-data, GPL-3.0, from Wowhead Forever map
+  points). Changed: compared with our world and only what we lacked was written as ours; the map areas are drawn from our own spawns.
+- Spark of Freedom in `sql/custom/world/2026_11_22_35_world_forever_spark_of_freedom_escort.sql`: quest record from Efficient Games
+  (EG Link, CC BY 4.0) as Everlake's world data has it (GPL-3.0), giver and turn-in from QuestieDB's Forever traces (GPL-3.0). Changed:
+  written as our rows; the escort script and path are ours.
+- My Little Friends in `sql/custom/world/2026_11_30_91_world_forever_my_little_friends.sql`: quest record, objectives, texts,
+  vendor item and NPC names from [Efficient Games](https://efficient.games) (EG Link, CC BY 4.0); kit contents and critter spawn spots
+  from QuestieDB's Forever and Season of Discovery data (GPL-3.0). Changed: written as our rows; spawn heights read on our own maps,
+  and the specimen catch is our own SmartAI.
+- Missing Forever quests in `sql/custom/world/2026_12_01_30_world_forever_missing_quests_kalimdor_1.sql`: quest records, objectives,
+  rewards, texts and the givers and turn-ins players met from [Efficient Games](https://efficient.games) (EG Link, CC BY 4.0); previous
+  quests, exclusive pairs and object givers from QuestieDB's Forever data (GPL-3.0). Changed: written as our rows.
 - French quest text in `sql/custom/world/2026_11_15_98_world_forever_quest_locale_frFR_wowhead.sql`: from Wowhead's WoW Forever
   database (www.wowhead.com/forever), French pages, collected and shared by Ashendris (Mizuka). Changed: compared with our world and
   only the fields we lacked or that differ from live were written.
@@ -85,10 +99,28 @@ redistributing. Source files of the module do not carry per-file headers; this n
   keep their keys with no `[section]` header or with several (`ConfigMgr::LoadAdditionalFile` and its test, Everlake db11c6d9 and
   03481268).
 - Weapon chance-on-hit rates in `sql/custom/world/2026_11_06_41_world_classic_weapon_proc_every_hit.sql` and
-  `2026_11_16_80_world_forever_item_proc_ppm_measured.sql`: from [wowsims/forever](https://github.com/wowsims/forever)
+  `2026_11_16_80_world_forever_item_proc_ppm_measured.sql` and `2026_12_12_80_world_forever_raid_weapon_proc_rates.sql`: from [wowsims/forever](https://github.com/wowsims/forever)
   (`tools/database/overrides/weapon_procs.go`), MIT licence, copyright the wowsims contributors. Only the rates were taken.
+- ForeverBots Remote, created by Tempritscher (OxideGer): the server part of the ForeverBots Panel's inventory, gear, professions,
+  camp, supply and Prepare for Adventure pages (`src/modules/PlayerbotV2/Session/AddonRemote*`, `Session/RemoteCamp.*`,
+  `Session/RemotePrep.*`, `Session/RemoteSupply.*`, `Api/Remote*`, `src/server/game/Spells/ClassicCampPlacements.h`, the
+  `tests/game/ClassicRemote*` tests and `src/modules/PlayerbotV2/REMOTE.md`). Contributed with permission and taken as given, with
+  Oxide as the commits' author; licensed GPL-2.0-or-later like the rest of the module.
+- TortoiseBotsForeverManager v1.0.4 by Sagiroth (`src/modules/PlayerbotV2/Addon/TortoiseBotsForeverManager`), MIT, taken as
+  given; its LICENSE and NOTICE are in the folder.
+- Raid boss loot in `sql/custom/world/2026_12_14_86_world_forever_raid_loot_wowsims_bosses.sql` and `2026_12_14_88_world_forever_raid_loot_wowsims_hyjal_1216.sql`: which boss drops which item, from
+  [wowsims/forever](https://github.com/wowsims/forever) (`tools/database/overrides/raid_boss_drops.go`), MIT licence, copyright the
+  wowsims contributors. Only the boss and item ids were taken.
+- Raid item levels and stat lines of build 71427 in `sql/custom/hotfixes/2026_12_13_84_hotfixes_forever_raid_items_71427_ilvl.sql`: from
+  [wowsims/forever](https://github.com/wowsims/forever) (`assets/database/db.json`), MIT licence, copyright the wowsims contributors.
 - Forever Combat Nameplates (`src/modules/PlayerbotV2/Addon/ForeverCombatNameplates` and the combat nameplate filter in `Player.cpp`,
-  `ChatHandler.cpp`, `WorldSession.cpp` and `ViewerDependentValues.h`): by SIN, GPL-2.0 (COPYING in the add-on folder).
+  `ChatHandler.cpp`, `WorldSession.cpp` and `ViewerDependentValues.h`): contributed with permission to use it as this project's own
+  work, so it is part of our own code and licensed GPL-2.0-or-later.
+- LazyKey module (`src/modules/LazyKey`, the one-button rotation `.lazy`): the rules (`LazyKeyRules.h`, `LazyLockRules.h`) and
+  their glue (`LazyKeyPress.cpp`, `LazyLockPress.cpp`) are Karrz's lazy keys, moved from Playerbot V2, where Karrz wrote them; none
+  of it comes from agatho's PlayerbotV2. The game actions (`LazyKeyGame.cpp`: cast, swing, pet attack, trinkets, spec, power) were
+  written new from a behaviour spec, modelled on core's own client handlers, in place of the Playerbot API calls, so the module
+  holds no agatho code. Licensed GPL-2.0-or-later.
 - The Hallow's End link for the Southshore Stink Bomb Counter in `sql/custom/world/2026_11_16_97_*.sql` and the Pledge of Adoration
   cards in `2026_11_19_98_*.sql` were checked against
   [cmangos classic-db](https://github.com/cmangos/classic-db) (GPL-2.0).
@@ -96,3 +128,7 @@ redistributing. Source files of the module do not carry per-file headers; this n
   [Efficient Games](https://efficient.games) (https://github.com/JIVESCORP/eg-link-output-wowf), licensed under
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), picked and converted to our tables. Quest givers, turn-ins, classes
   and previous quests in `_71_` also from [NorgannonDB](https://github.com/zmarotrix/NorgannonDB) by zmarotrix (GPL-3.0).
+- Raid boss creature ids and boss loot lists for Hyjal Summit and The Barrow Deeps in
+  `sql/custom/world/2026_12_10_96_world_forever_early_raids_loot_forever_db.sql` and `2026_12_10_97_world_forever_early_raids_live_boss_ids.sql`:
+  Data from [ForeverDB.net](https://github.com/foreverfraddons/forever-db) (forever-db, GPL-3.0), facts only (which creature id
+  drops which item ids). Changed: no code or text copied; matched against our own boss lists and written as our own rows.

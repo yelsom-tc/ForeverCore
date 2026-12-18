@@ -148,7 +148,10 @@ InstanceMap* MapManager::CreateInstance(uint32 mapId, uint32 instanceId, Instanc
         CharacterDatabase.Execute(stmt);
     }
 
-    map->LoadRespawnTimes();
+    // Instance.KeepDungeonProgress: only a kept dungeon has dead creatures to pick up. A fresh copy may get the id of one that has just
+    // unloaded, whose respawn rows are still waiting in the async queue to be deleted (MapManager::DestroyMap): it loads none.
+    if (!map->KeepsDungeonProgress() || sInstanceLockMgr.IsKeptDungeonInstance(mapId, instanceId))
+        map->LoadRespawnTimes();
     map->LoadCorpseData();
     if (group)
         map->TrySetOwningGroup(group);
@@ -215,6 +218,23 @@ static ObjectGuid GetInstanceOwner(Player const* player, Group const* group, Map
     return owner;
 }
 
+// Instance.KeepDungeonProgress: after a restart no group or player remembers its recent dungeon instance (that lives in memory only), so
+// the kept instance the instance owner (group leader or the player alone) was last in is used, else the entering player's own one.
+static uint32 FindKeptDungeonInstanceForPlayer(Player const* player, ObjectGuid const& instanceOwnerGuid, MapDb2Entries const& entries)
+{
+    if (!sWorld->getBoolConfig(CONFIG_INSTANCE_KEEP_DUNGEON_PROGRESS) || entries.MapDifficulty->HasResetSchedule() || entries.Map->IsBattlegroundOrArena())
+        return 0;
+
+    Difficulty const difficulty = Difficulty(entries.MapDifficulty->DifficultyID);
+    if (uint32 instanceId = sInstanceLockMgr.FindKeptDungeonInstance(instanceOwnerGuid, entries.Map->ID, difficulty))
+        return instanceId;
+
+    if (instanceOwnerGuid != player->GetGUID() && !player->GetSession()->IsBot())
+        return sInstanceLockMgr.FindKeptDungeonInstance(player->GetGUID(), entries.Map->ID, difficulty);
+
+    return 0;
+}
+
 // A bot goes where its group's human is: the instance a human member of the bot's group stands in for this map. A group formed while
 // the human was already inside (a re-formed raid, bots called in after) names no instance, or one led by a bot that holds no save, and
 // the first bot in would open a second copy of the dungeon the human can only reach with a summon (`.appear` on the bots landed
@@ -246,10 +266,11 @@ Map* MapManager::CreateMap(uint32 mapId, Player* player, Optional<uint32> lfgDun
     if (!entry)
         return nullptr;
 
-    std::scoped_lock lock(_mapsLock);
+    std::unique_lock lock(_mapsLock);
 
     Map* map = nullptr;
     uint32 newInstanceId = 0;                       // instanceId of the resulting map
+    bool createdInstance = false;                   // the instance load hook runs outside the registry lock
 
     if (entry->IsBattlegroundOrArena())
     {
@@ -301,6 +322,10 @@ Map* MapManager::CreateMap(uint32 mapId, Player* player, Optional<uint32> lfgDun
             // MapDifficulty rows have a reset schedule - always reuse the recent instance
             newInstanceId = group ? group->GetRecentInstanceId(mapId) : player->GetRecentInstanceId(mapId);
 
+            // Instance.KeepDungeonProgress: the dungeon this player or group was in before the server restarted
+            if (!newInstanceId)
+                newInstanceId = FindKeptDungeonInstanceForPlayer(player, instanceOwnerGuid, entries);
+
             // If not found or instance is not a normal dungeon, generate new one
             if (!newInstanceId)
                 newInstanceId = GenerateInstanceId();
@@ -323,6 +348,7 @@ Map* MapManager::CreateMap(uint32 mapId, Player* player, Optional<uint32> lfgDun
         {
             map = CreateInstance(mapId, newInstanceId, instanceLock, Difficulty(entries.MapDifficulty->DifficultyID), GetTeamIdForTeam(sCharacterCache->GetCharacterTeamByGuid(instanceOwnerGuid)), group,
                 lfgDungeonsId);
+            createdInstance = true;
             if (group)
                 group->SetRecentInstance(mapId, instanceOwnerGuid, newInstanceId);
             else
@@ -367,6 +393,13 @@ Map* MapManager::CreateMap(uint32 mapId, Player* player, Optional<uint32> lfgDun
         }
     }
 
+    if (createdInstance)
+    {
+        // module code may query the map registry from the hook, so drop the registry lock first
+        lock.unlock();
+        map->ToInstanceMap()->NotifyInstanceLoad();
+    }
+
     return map;
 }
 
@@ -398,6 +431,9 @@ uint32 MapManager::FindInstanceIdForPlayer(uint32 mapId, Player const* player) c
             newInstanceId = instanceLock->GetInstanceId();
         else // Try finding instance id for normal dungeon (Classic 1.60: also for maps with a reset schedule, see CreateMap)
             newInstanceId = group ? group->GetRecentInstanceId(mapId) : player->GetRecentInstanceId(mapId);
+
+        if (!newInstanceId && !instanceLock)
+            newInstanceId = FindKeptDungeonInstanceForPlayer(player, instanceOwnerGuid, entries);
 
         if (!newInstanceId)
             return 0;
@@ -470,6 +506,12 @@ bool MapManager::DestroyMap(Map* map)
 
     map->UnloadAll();
 
+    // Instance.KeepDungeonProgress: an instance unloading while the server runs (everyone left, or it was reset) ends as it always did;
+    // only a shutdown keeps it (UnloadAll below)
+    if (InstanceMap* instanceMap = map->ToInstanceMap())
+        if (instanceMap->KeepsDungeonProgress() || sInstanceLockMgr.IsKeptDungeonInstance(map->GetId(), map->GetInstanceId()))
+            sInstanceLockMgr.DeleteDungeonProgress(map->GetId(), map->GetInstanceId());
+
     // Free up the instance id and allow it to be reused for normal dungeons, bgs and arenas
     if (map->IsBattlegroundOrArena() || (map->IsDungeon() && !map->GetMapDifficulty()->HasResetSchedule()))
         sMapMgr->FreeInstanceId(map->GetInstanceId());
@@ -488,6 +530,10 @@ void MapManager::UnloadAll()
     // first unload maps
     for (auto iter = i_maps.begin(); iter != i_maps.end(); ++iter)
     {
+        // Instance.KeepDungeonProgress: the server is going down, write the final state of every kept dungeon before it unloads
+        if (InstanceMap* instanceMap = iter->second->ToInstanceMap())
+            instanceMap->SaveDungeonProgress(true);
+
         iter->second->UnloadAll();
 
         sOutdoorPvPMgr->DestroyOutdoorPvPForMap(iter->second.get());
@@ -526,6 +572,11 @@ void MapManager::InitInstanceIds()
 
     if (QueryResult result = CharacterDatabase.Query("SELECT IFNULL(MAX(instanceId), 0) FROM character_instance_lock"))
         maxExistingInstanceId = std::max(maxExistingInstanceId, (*result)[0].GetUInt64());
+
+    // Instance.KeepDungeonProgress: kept dungeons hold their ids too (registered by InstanceLockMgr::LoadDungeonProgress)
+    if (sWorld->getBoolConfig(CONFIG_INSTANCE_KEEP_DUNGEON_PROGRESS))
+        if (QueryResult result = CharacterDatabase.Query("SELECT IFNULL(MAX(instanceId), 0) FROM instance_dungeon_progress"))
+            maxExistingInstanceId = std::max(maxExistingInstanceId, (*result)[0].GetUInt64());
 
     _freeInstanceIds->resize(maxExistingInstanceId + 2, true); // make space for one extra to be able to access [_nextInstanceId] index in case all slots are taken
 

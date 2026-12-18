@@ -46,6 +46,7 @@
 #include "Player.h"
 #include "PoolMgr.h"
 #include "QueryPackets.h"
+#include "ScriptMgr.h"
 #include "ScriptedGossip.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
@@ -364,6 +365,7 @@ void Creature::AddToWorld()
         if (GetZoneScript())
             GetZoneScript()->OnCreatureCreate(this);
 
+        sScriptMgr->OnCreatureAddWorld(this);
 #ifdef ELUNA
         if (Eluna* e = GetEluna())
             e->OnAddToWorld(this);
@@ -390,6 +392,10 @@ void Creature::RemoveFromWorld()
         if (m_spawnId)
             Trinity::Containers::MultimapErasePair(GetMap()->GetCreatureBySpawnIdStore(), m_spawnId, this);
         GetMap()->GetObjectsStore().Remove<Creature>(this);
+
+        // Last, after Unit::RemoveFromWorld cleared IsInWorld(). Do not despawn, delete or remove this creature
+        // from the hook. Never keep the pointer for later: defer by GUID and look it up again next update.
+        sScriptMgr->OnCreatureRemoveWorld(this);
     }
 }
 
@@ -588,10 +594,11 @@ bool Creature::InitEntry(uint32 entry, CreatureData const* data /*= nullptr*/)
     CreatureStaticFlagsHolder staticFlags = GenerateStaticFlags(m_creatureDifficulty, GetSpawnId(), GetMap()->GetDifficultyID());
     ApplyAllStaticFlags(staticFlags);
 
-    _staticFlags.ApplyFlag(CREATURE_STATIC_FLAG_NO_XP, creatureInfo->type == CREATURE_TYPE_CRITTER
+    if (creatureInfo->type == CREATURE_TYPE_CRITTER
         || IsPet()
         || IsTotem()
-        || creatureInfo->flags_extra & CREATURE_FLAG_EXTRA_NO_XP);
+        || creatureInfo->flags_extra & CREATURE_FLAG_EXTRA_NO_XP)
+        _staticFlags.ApplyFlag(CREATURE_STATIC_FLAG_NO_XP, true);
 
     // TODO: migrate these in DB
     _staticFlags.ApplyFlag(CREATURE_STATIC_FLAG_2_ALLOW_MOUNTED_COMBAT, (GetCreatureDifficulty()->TypeFlags & CREATURE_TYPE_FLAG_ALLOW_MOUNTED_COMBAT) != 0);
@@ -786,6 +793,11 @@ void Creature::Update(uint32 diff)
             m_vehicleKit->Reset();
         m_triggerJustAppeared = false;
         AI()->JustAppeared();
+
+        // JustAppeared can despawn the creature (a summon that unsummons itself), then it is out of the world already.
+        // A corpse (a dead pet at login) does not appear: the hook is for living creatures only.
+        if (IsInWorld() && IsAlive())
+            sScriptMgr->OnCreatureAppear(this);
     }
 
     UpdateMovementCapabilities();
@@ -1338,6 +1350,8 @@ void Creature::InitializeReactState()
     else if (IsCivilian())
         SetReactState(REACT_DEFENSIVE);
     */
+    else if (_staticFlags.HasFlag(CREATURE_STATIC_FLAG_2_SPAWN_DEFENSIVE))
+        SetReactState(REACT_DEFENSIVE); // Everlake: live roaming elites (Harvest Golem V000-A) fight only when attacked
     else
         SetReactState(REACT_AGGRESSIVE);
 }
@@ -1690,20 +1704,21 @@ void Creature::UpdateLevelDependantStats()
         ClassicCreatureClassLevelStats const* classicBase = classicStats ? sObjectMgr->GetCreatureClassicClassLevelStats(level, cInfo->unit_class) : nullptr;
         if (classicBase)
         {
-            // Classic.ForeverCreatureHealth: the curve fit to sniffed official Forever creatures instead of the VMaNGOS one
-            uint32 const baseHealth = sWorld->getBoolConfig(CONFIG_CLASSIC_FOREVER_CREATURE_HEALTH) && classicBase->HealthForever
+            // Raids keep the VMaNGOS curve unless Classic.CreatureHealth.Raids = 1: no official raid creature health is known yet
+            Map const* map = FindMap();
+            bool const healthChangesApply = !map || !map->IsRaid() || sWorld->getBoolConfig(CONFIG_CLASSIC_CREATURE_HEALTH_RAIDS);
+            // Classic.ForeverCreatureHealth: the curve fit to sniffed official Forever creatures instead of the VMaNGOS one. Live
+            // check 8 December 2026 (level 35-41 mobs of four classes): live health = this curve x the creature's health multiplier.
+            uint32 const baseHealth = healthChangesApply && sWorld->getBoolConfig(CONFIG_CLASSIC_FOREVER_CREATURE_HEALTH) && classicBase->HealthForever
                 ? classicBase->HealthForever : classicBase->Health;
-            // Classic.CreatureHealth.*: Forever gave higher level creatures more health (Blizzard notes of 2 November 2026, no numbers):
-            // nothing at RaiseFromLevel and below, then a straight rise to RaiseAt60Pct more at level 60. Raids only with .Raids = 1.
+            // Classic.CreatureHealth.*: an older estimate of Forever's higher creature health (Blizzard notes of 2 November 2026, no
+            // numbers), off by default since the Forever curve already holds it: nothing at RaiseFromLevel and below, then a straight
+            // rise to RaiseAt60Pct more at level 60.
             float highLevelMod = 1.0f;
             uint32 const raiseFrom = sWorld->getIntConfig(CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_FROM_LEVEL);
             uint32 const raiseAt60 = sWorld->getIntConfig(CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_AT_60_PCT);
-            if (raiseAt60 && level > raiseFrom && raiseFrom < 60)
-            {
-                Map const* map = FindMap();
-                if (!map || !map->IsRaid() || sWorld->getBoolConfig(CONFIG_CLASSIC_CREATURE_HEALTH_RAIDS))
-                    highLevelMod += float(raiseAt60) / 100.0f * float(std::min<uint32>(level, 60) - raiseFrom) / float(60 - raiseFrom);
-            }
+            if (healthChangesApply && raiseAt60 && level > raiseFrom && raiseFrom < 60)
+                highLevelMod += float(raiseAt60) / 100.0f * float(std::min<uint32>(level, 60) - raiseFrom) / float(60 - raiseFrom);
             uint32 health = std::max(1u, uint32(std::round(GetHealthMod(classification) * baseHealth * classicStats->HealthMultiplier * highLevelMod)));
             SetCreateHealth(health);
             SetMaxHealth(health);
@@ -2503,7 +2518,14 @@ void Creature::Respawn(bool force)
     else
     {
         if (m_spawnId)
+        {
+            // An explicit respawn (script, GM command) brings the spawn back now. Map::CheckRespawn holds a respawn while the
+            // spawn's corpse still lies on the map (one body per spawn), so this corpse goes first; otherwise a scripted event
+            // reset waited for the corpse to decay (up to 5 minutes for an elite) before its creature came back.
+            if (getDeathState() == CORPSE && !IsSummon() && !IsDestroyedObject())
+                RemoveCorpse(false, true);
             GetMap()->Respawn(SPAWN_TYPE_CREATURE, m_spawnId);
+        }
     }
 
     TC_LOG_DEBUG("entities.unit", "Respawning creature {} ({})",
@@ -4019,6 +4041,9 @@ void Creature::AtEngage(Unit* target)
 
     if (CreatureAI* ai = AI())
         ai->JustEngagedWith(target);
+
+    sScriptMgr->OnCreatureEngage(this, target);
+
     if (CreatureGroup* formation = GetFormation())
         formation->MemberEngagingTarget(this, target);
 
@@ -4040,6 +4065,11 @@ void Creature::AtDisengage()
         UpdateSpeed(MOVE_SWIM);
         UpdateSpeed(MOVE_FLIGHT);
     }
+
+    // a creature that dies leaves combat too (OnCreatureJustDied tells that), and a dismissed pet leaves combat after
+    // it left the world (OnCreatureRemoveWorld told that)
+    if (IsAlive() && IsInWorld())
+        sScriptMgr->OnCreatureLeaveCombat(this);
 }
 
 void Creature::ForcePartyMembersIntoCombat()

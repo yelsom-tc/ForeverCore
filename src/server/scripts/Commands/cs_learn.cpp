@@ -34,6 +34,8 @@ EndScriptData */
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "WorldSession.h"
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace Trinity::ChatCommands;
 class learn_commandscript : public CommandScript
@@ -293,13 +295,34 @@ public:
 
     static bool HandleLearnAllLangCommand(ChatHandler* handler)
     {
-        sLanguageMgr->ForEachLanguage([handler](uint32 /*lang*/, LanguageDesc const& languageDesc)
+        Player* player = handler->GetPlayer();
+
+        // GM command: set language skills directly instead of learning language spells. Learning the spell would also
+        // add the fake 1/300 SkillTier rows on this fork; Player::LearnDefaultSkill uses this same 300/300 path for
+        // languages. LanguageMgr can have several descriptors for one language id (Common has 668 and obsolete aliases
+        // 813..817), so keep the descriptor with the lowest spell id to avoid picking an obsolete alias at random.
+        std::unordered_map<uint32, LanguageDesc> languageSkills;
+        sLanguageMgr->ForEachLanguage([&languageSkills](uint32 languageId, LanguageDesc const& languageDesc)
         {
-            if (languageDesc.SpellId)
-                handler->GetSession()->GetPlayer()->LearnSpell(languageDesc.SpellId, false);
+            if (!languageDesc.SkillId)
+                return true;
+
+            auto itr = languageSkills.find(languageId);
+            if (itr == languageSkills.end())
+                languageSkills.emplace(languageId, languageDesc);
+            else if (languageDesc.SpellId < itr->second.SpellId)
+                itr->second = languageDesc;
 
             return true;
         });
+
+        std::unordered_set<uint32> updatedSkills;
+        for (auto const& languageSkill : languageSkills)
+        {
+            uint32 skillId = languageSkill.second.SkillId;
+            if (updatedSkills.insert(skillId).second)
+                player->SetSkill(skillId, 0, 300, 300);
+        }
 
         handler->SendSysMessage(LANG_COMMAND_LEARN_ALL_LANG);
         return true;
@@ -377,8 +400,12 @@ public:
         // converting string that we try to find to lower case
         wstrToLower(namePart);
 
+        // The text can match several lines: ".learn all recipes engineering" also fits Gnomish and Goblin Engineering, whose ids
+        // come first, and only the profession's own line holds its recipes (through its child lines). So a whole-name match beats
+        // a part match and a top-level line (no parent) beats a child line; among equals the first line found wins.
         uint32 skillId = 0;
         char const* name = nullptr;
+        int32 bestScore = -1;
         for (uint32 i = 1; i < sSkillLineStore.GetNumRows(); ++i)
         {
             SkillLineEntry const* skillInfo = sSkillLineStore.LookupEntry(i);
@@ -390,20 +417,26 @@ public:
                 !skillInfo->CanLink)                            // only prof with recipes have set
                 continue;
 
-            LocaleConstant locale = LOCALE_enUS;
-            for (; locale < TOTAL_LOCALES; locale = LocaleConstant(locale + 1))
+            for (LocaleConstant locale = LOCALE_enUS; locale < TOTAL_LOCALES; locale = LocaleConstant(locale + 1))
             {
-                name = skillInfo->DisplayName[locale];
-                if (!name || !*name)
+                char const* lineName = skillInfo->DisplayName[locale];
+                if (!lineName || !*lineName || !Utf8FitTo(lineName, namePart))
                     continue;
 
-                if (Utf8FitTo(name, namePart))
-                    break;
-            }
-
-            if (locale < TOTAL_LOCALES)
-            {
-                skillId = i;
+                std::wstring wideName;
+                bool wholeName = false;
+                if (Utf8toWStr(lineName, wideName))
+                {
+                    wstrToLower(wideName);
+                    wholeName = wideName == static_cast<std::wstring const&>(namePart);
+                }
+                int32 const score = (wholeName ? 2 : 0) + (skillInfo->ParentSkillLineID == 0 ? 1 : 0);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    skillId = i;
+                    name = lineName;
+                }
                 break;
             }
         }
@@ -421,6 +454,12 @@ public:
 
     static void HandleLearnSkillRecipesHelper(Player* player, uint32 skillId)
     {
+        // Recipes are indexed by the skill line they raise (SkillupSkillLineID): a profession's recipes sit under its
+        // child lines (Tailoring 197 -> 2948), so the parent line alone holds almost none of them.
+        if (std::vector<SkillLineEntry const*> const* childSkillLines = sDB2Manager.GetSkillLinesForParentSkill(skillId))
+            for (SkillLineEntry const* childSkillLine : *childSkillLines)
+                HandleLearnSkillRecipesHelper(player, childSkillLine->ID);
+
         uint32 classmask = player->GetClassMask();
 
         std::vector<SkillLineAbilityEntry const*> const* skillLineAbilities = sDB2Manager.GetSkillLineAbilitiesBySkill(skillId);

@@ -1248,6 +1248,23 @@ Instance.IgnoreAttunement = 0
 Instance.IgnoreRaid = 0
 
 #
+#    Instance.MaxPlayers.Dungeon
+#    Instance.MaxPlayers.Raid
+#        Description: How many players (GMs not counted) a party dungeon (and scenario) or a raid lets in.
+#                     The value only raises the map's own size, it never lowers it: a 5-player dungeon set
+#                     to 40 takes 40, a 40-player raid set to 20 still takes 40. Playerbots count as players.
+#                     A group of more than 5 is a raid group; a raid group may enter a party dungeon (it is
+#                     still a party dungeon: its difficulty, loot, achievements and scripts stay those of
+#                     the 5-player map). Quest credit in a raid group needs Quests.IgnoreRaid = 1.
+#                     Takes effect on ".reload config", for players entering from then on.
+#        Default:     0  - (The map's own player count, original behaviour)
+#                     5  - (Party dungeons as before)
+#                     40 - (Up to a full 40-player raid group, the most a group holds)
+
+Instance.MaxPlayers.Dungeon = 0
+Instance.MaxPlayers.Raid = 0
+
+#
 #    Instance.BindOnEntry
 #        Description: Save a raid lockout (instance id, boss states) for every real player the moment
 #                     they enter a raid with a reset schedule, instead of waiting for the first boss
@@ -1270,6 +1287,21 @@ Instance.BindOnEntry = 0
 #                     1 - (Enabled)
 
 Instance.PersistRaidTrash = 0
+
+#
+#    Instance.KeepDungeonProgress
+#        Description: Optional server-owner option. Dungeons without a lockout (the 5-player
+#                     dungeons) keep their progress across a server shutdown or restart: the same
+#                     instance, its killed bosses and killed creatures (until their normal respawn
+#                     time), and players who logged out inside stay where they were. Everything else
+#                     works as before: an instance still ends when it is reset, or when it unloads
+#                     after everyone has left it (Instance.UnloadDelay).
+#                     Raids with a lockout are not affected (see Instance.PersistRaidTrash).
+#                     Needs a restart to change. Turning it off forgets all kept dungeons.
+#        Default:     0 - (Disabled, Blizzlike: every restart starts all dungeons fresh)
+#                     1 - (Enabled)
+
+Instance.KeepDungeonProgress = 0
 
 #
 #    Instance.AhnQirajGatesOpen
@@ -1506,7 +1538,7 @@ MaxPrimaryTradeSkill = 2
 #
 #    MinPetitionSigns
 #        Description: Number of required signatures on charters to create a guild.
-#        Range:       0-4
+#        Range:       0-9 (the official realm needs 9)
 #        Default:     4
 
 MinPetitionSigns = 4
@@ -2055,6 +2087,20 @@ Corpse.Decay.MinusMob  = 150
 #         Default:    0.5
 
 Rate.Corpse.Decay.Looted = 0.5
+
+#
+#    Rate.PetHappiness.Decay
+#        Description: Multiplier for the happiness hunter pets lose over time (vanilla:
+#                     670 points every 7.5 seconds, 1.5x that in combat).
+#                     0 turns happiness off: the client (PetHappinessEnabled = false) cannot
+#                     show it, so pets are held at full, get no happy or unhappy damage change,
+#                     lose nothing when they die and never lose loyalty for it.
+#        Range:       0-2
+#         Default:    0   - happiness off (like the official realm)
+#                     1.0 - vanilla decay
+#                     0.5 - half the vanilla decay
+
+Rate.PetHappiness.Decay = 0
 
 #
 #    Rate.Creature.Damage.Normal
@@ -3505,6 +3551,16 @@ Network.SkipBuildAuthKeyCheck = 0
 Network.EnterEncryptedModeDelay = 1500
 
 #
+#    Network.EnterEncryptedModeRegionGroup
+#        Description: Region group sent in SMSG_ENTER_ENCRYPTED_MODE. The 1.60 client checks the packet's signature with the
+#                     public key of this group, and the Forever launcher writes the server's key into group 8 (its
+#                     RegionGroup setting). With another value the client cannot check the signature and leaves the realm
+#                     with reason 24 (WOW51900319).
+#        Default:     8
+
+Network.EnterEncryptedModeRegionGroup = 8
+
+#
 #    Network.ConnectionsPerIp
 #        Description: Open game connections allowed from one address. A player uses two (realm and instance). Connections
 #                     from this PC (127.0.0.1) are never limited. Raise it when many players share one internet address
@@ -3925,10 +3981,29 @@ GameObject.CheckInvalidPosition = 0
 #
 #     Loot.EnableAELoot
 #        Description: Enables AE loot which will allow looting all creatures within a 30 yards radius at once
-#        Default:     1  - (AE loot enabled)
-#                     0  - (AE loot disabled)
+#        Default:     0  - (AE loot disabled, one corpse per loot window as on live)
+#                     1  - (AE loot enabled)
 
-Loot.EnableAELoot = 1
+Loot.EnableAELoot = 0
+
+#
+#     Loot.JunkToGold
+#        Description: Looted grey (poor quality) items are paid out at their vendor price instead of going into the bags,
+#                     with a chat line. Their appearance is still collected, as looting them would have. Quest items,
+#                     greys without a sell price and bots are left alone; at the gold cap the item is looted normally.
+#                     Read at every loot (reload config applies it).
+#        Default:     0  - (Disabled, greys go into the bags)
+#                     1  - (Enabled)
+
+Loot.JunkToGold = 0
+
+#
+#     Loot.JunkToGold.Message
+#        Description: With Loot.JunkToGold, a chat line names each grey item sold and its price.
+#        Default:     1  - (Enabled)
+#                     0  - (Disabled)
+
+Loot.JunkToGold.Message = 1
 
 #
 #     Loot.SharedEncounterLoot
@@ -4058,6 +4133,27 @@ AuctionHouseBot.Vanilla.MarketPrices = 0
 AuctionHouseBot.Vanilla.MarketPrices.Scale = 1
 
 #
+#    AuctionHouseBot.Vanilla.MarketPrices.Only
+#       Description: List only items that have a market price in auctionhousebot_market_price. When the prices come from
+#                    live trading, an item without one never traded there: out of era, raid-only, event or never traded.
+#                    Off while no prices are loaded (AuctionHouseBot.Vanilla.MarketPrices = 0 or an empty table), so it
+#                    can not empty the auction house. Read when the bot starts.
+#       Default:     0 - (Disabled, every item the other filters allow)
+#                    1 - (Enabled)
+
+AuctionHouseBot.Vanilla.MarketPrices.Only = 0
+
+#    AuctionHouseBot.Vanilla.LiveLadder
+#       Description: Price and time the bot's listings of items with a market price the way players list: a ladder over
+#                    the market price (stackable goods mostly at it with a tail up to 3x, gear from the market price to
+#                    several times it) instead of all within 4% of it, and for 2, 8 or 24 hours (5, 69 and 26 in 100)
+#                    instead of AuctionHouseBot.MinTime..MaxTime.
+#       Default:     0 - (Disabled)
+#                    1 - (Enabled)
+
+AuctionHouseBot.Vanilla.LiveLadder = 0
+
+#
 #    AuctionHouseBot.Alliance.Items.Amount.Ratio
 #       Description: Enable/Disable (disabled if 0) the part of AHBot that puts items up for auction on Alliance AH
 #       Default:     100 - (Enabled with 100% of items specified in AuctionHouse.Items.Amount.color section)
@@ -4151,6 +4247,36 @@ AuctionHouseBot.Items.Crafted = 0
 #       Default:     0 - (Disabled)
 
 AuctionHouseBot.Items.Crafted.MinStock = 0
+
+#    AuctionHouseBot.Items.Commodity.MinUnits
+#       Description: Keep every stackable trade good and reagent of the pool that has a market price (cloth, ore, bars,
+#                    leather, herbs, dust; AuctionHouseBot.Vanilla.MarketPrices) at this many units or more, in stacks of up to 20,
+#                    at the market price. The random fill tops up a quality and class share with any item of it, so a
+#                    trade good bought out comes back only by chance. Items with nothing on sale are refilled first.
+#       Default:     0 - (Disabled)
+
+AuctionHouseBot.Items.Commodity.MinUnits = 0
+
+#    AuctionHouseBot.Items.Commodity.PerCycle
+#       Description: At most this many posts per seller pass for AuctionHouseBot.Items.Commodity.MinUnits.
+#       Default:     60
+
+AuctionHouseBot.Items.Commodity.PerCycle = 60
+
+#    AuctionHouseBot.Items.Market.MinListings
+#       Description: Keep every other item of the pool that has a market price (gear, recipes, consumables...) listed at
+#                    least this many times, so everything players trade is on sale at once, as on a live realm. Items with
+#                    nothing on sale are listed first. The seller writes how many market-priced items are on sale every
+#                    10 minutes whatever this is set to.
+#       Default:     0 - (Disabled)
+
+AuctionHouseBot.Items.Market.MinListings = 0
+
+#    AuctionHouseBot.Items.Market.PerCycle
+#       Description: At most this many posts per seller pass for AuctionHouseBot.Items.Market.MinListings.
+#       Default:     60
+
+AuctionHouseBot.Items.Market.PerCycle = 60
 
 #
 #    AuctionHouseBot.Bind.*
@@ -4407,7 +4533,8 @@ AuctionHouseBot.Class.Container.ItemLevel.Max = 0
 
 #
 #    AuctionHouseBot.forceIncludeItems
-#       Description: Include these items and ignore ALL filters
+#       Description: Include these items and ignore ALL filters. Each is kept listed at least once, also in a class
+#                    whose AuctionHouseBot.Class.* weight is 0.
 #                    List of ids with delimiter ','
 #       Default:     ""
 
@@ -5122,6 +5249,21 @@ Load.Locales = 1
 ###################################################################################################
 
 ###################################################################################################
+# TRANSMOG
+#
+#    Transmog.IgnoreLevelRequirement
+#        Description: Let players use a collected appearance before they reach the required level
+#                     of the item it comes from. Off keeps the official rule (below the item's level
+#                     the appearance can't be used).
+#        Default:     0 - (Disabled, as on the official realm)
+#                     1 - (Enabled, no level requirement for transmog)
+
+Transmog.IgnoreLevelRequirement = 0
+
+#
+###################################################################################################
+
+###################################################################################################
 # DEATH RECAP (deathcam)
 #
 #    Classic.Hardcore
@@ -5132,6 +5274,79 @@ Load.Locales = 1
 #                     1 - (Hardcore realm)
 
 Classic.Hardcore = 0
+
+#    Classic.PetGearScaling
+#        Description: Hunter pets and warlock demons inherit owner stats via the client's hidden
+#                     scaling auras (spells 415429/416189 "Pet Scaling" and 415431 "Avoidance",
+#                     flagged OwnerPowerScaling). Pets stop receiving stat-increasing player buffs;
+#                     heals and proc/offensive buffs still apply. Coefficients below are the
+#                     share of the owner's stat the pet inherits — values marked "verified" come
+#                     from official patch notes / client data, the rest are best-guess defaults
+#                     until measured on official.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+#
+#        Classic.PetGearScaling.StaminaHealth  = 2.0   health gained per owner stamina point (verified)
+#        Classic.PetGearScaling.ArmorPct       = 0.30  share of owner armor (verified)
+#        Classic.PetGearScaling.AttackPowerPct = 0.10  share of max(owner melee, ranged) AP (verified)
+#        Classic.PetGearScaling.CritPct        = 1.0   share of higher melee/ranged crit (verified)
+#        Classic.PetGearScaling.HitPct         = 1.0   share of owner hit chance (verified)
+#        Classic.PetGearScaling.ExpertisePct   = 1.0   share of owner expertise (unverified)
+#        Classic.PetGearScaling.ResistancePct  = 0.40  share of owner resistances (40% is the
+#                                                    consistent cross-era figure — Petopia, warlock
+#                                                    minion tables, Cataclysm guides)
+#        Classic.PetGearScaling.DamageDonePct  = 0.125 hunter: share of max(melee, ranged) AP as pet spell
+#                                                    damage (TBC/WotLK lineage; owner spellpower itself
+#                                                    confirmed not to transfer)
+#        Classic.PetGearScaling.HastePct       = 1.0   share of owner melee/spell haste (unverified)
+#        Classic.PetGearScaling.DodgePct       = 1.0   share of owner dodge (unverified)
+#
+#        Demon-only slots (warlock pet scaling aura):
+#        Classic.PetGearScaling.DemonSpellPowerToAP     = 0.57  share of strongest spell school -> demon AP (unverified)
+#        Classic.PetGearScaling.DemonSpellPowerToDamage = 0.15  share of strongest spell school -> demon damage (unverified)
+#        Classic.PetGearScaling.DemonIntPct             = 0.30  share of owner intellect -> demon mana
+#                                                              (warlock minion table / Cataclysm guides)
+#        Classic.PetGearScaling.DemonManaRegenPct       = 1.0   share of owner mana regen — mirrors the
+#                                                              owner's LIVE rate (dips during the
+#                                                              five-second rule); pass-through guess
+#        Classic.PetGearScaling.DemonHealingDonePct     = 0.0   share of owner healing power (no evidence
+#                                                              this slot is used in any era)
+#
+#        Avoidance (-50% AoE damage taken) is carried by spell 415431 itself and needs no coefficient.
+
+Classic.PetGearScaling = 1
+
+Classic.PetGearScaling.StaminaHealth          = 2.0
+Classic.PetGearScaling.ArmorPct               = 0.30
+Classic.PetGearScaling.AttackPowerPct         = 0.10
+Classic.PetGearScaling.CritPct                = 1.0
+Classic.PetGearScaling.HitPct                 = 1.0
+Classic.PetGearScaling.ExpertisePct           = 1.0
+Classic.PetGearScaling.ResistancePct          = 0.40
+Classic.PetGearScaling.DamageDonePct          = 0.125
+Classic.PetGearScaling.HastePct               = 1.0
+Classic.PetGearScaling.DodgePct               = 1.0
+Classic.PetGearScaling.DemonSpellPowerToAP     = 0.57
+Classic.PetGearScaling.DemonSpellPowerToDamage = 0.15
+Classic.PetGearScaling.DemonIntPct             = 0.30
+Classic.PetGearScaling.DemonManaRegenPct       = 1.0
+Classic.PetGearScaling.DemonHealingDonePct     = 0.0
+
+#
+#    Classic.ForeverRage
+#        Description: Warrior rage from dealing melee damage as WoW Forever has it (measured on live), instead of the 1.12
+#                     damage formula: a swing that lands gives rage from its weapon's speed (OneHandPerSpeed / TwoHandPerSpeed
+#                     rage per second of speed), the same at every level and for any damage; a crit gives twice that, an
+#                     off-hand swing half, a miss, dodge or parry nothing. Rage from damage taken keeps the 1.12 formula.
+#        Default:     1 - (weapon-speed rage, as live)
+#                     0 - (1.12 rage formula)
+#
+#        Classic.ForeverRage.OneHandPerSpeed = 3.5   rage per second of weapon speed, one-handed, unarmed and forms (live)
+#        Classic.ForeverRage.TwoHandPerSpeed = 4.5   rage per second of weapon speed, two-handed (live)
+
+Classic.ForeverRage = 1
+Classic.ForeverRage.OneHandPerSpeed = 3.5
+Classic.ForeverRage.TwoHandPerSpeed = 4.5
 
 #    Recap.Enable
 #        Description: Record the last seconds around players and let anyone watch a death again
@@ -5195,7 +5410,10 @@ Classic.AdventureGuide = 0
 #    Classic.OpcodeGroupShift
 #        Description: Client 1.60.1.70291 numbers the message groups one higher than 70245 (and changed some packet and
 #                     update field layouts). -1 picks it from the realm's game build (realmlist.gamebuild >= 70291).
-#        Default:     -1 - (From the realm build)
+#                     A realm with gamebuild 0 serves any client build: it always uses the newest numbering, because
+#                     SMSG_AUTH_CHALLENGE is sent before CMSG_AUTH_SESSION says which build connected (70291+ clients
+#                     accept that; older ones cannot finish the handshake).
+#        Default:     -1 - (From the realm build; gamebuild 0: 70291+)
 #                      0 - (70245 and older)
 #                      1 - (70291 and newer)
 
@@ -5299,10 +5517,21 @@ Classic.OfficialFeatureFlags = 1
 #        Description: Vanilla mount rules: no mounting indoors (buildings, caves), walking indoors dismounts, and no mounting
 #                     in the Warsong Gulch start rooms while the doors are closed. The indoor test uses the WMO flags of
 #                     the vmaps (needs vmap.enableLOS).
-#        Default:     1 - (Enabled)
+#        Default:     1 - (Enabled, Vanilla Behaviour - Refused Indoors)
 #                     0 - (Disabled)
 
 Classic.MountIndoorsRules = 1
+
+#    Classic.ShapeshiftIndoorsRules
+#        Description: Vanilla shapeshift rules: refuse shapeshift forms (Travel Form, Bear Form, Cat Form,
+#                     Aquatic Form, Ghost Wolf, etc.) indoors like mounts. Travel Form carries
+#                     SPELL_ATTR0_ONLY_OUTDOORS in the client data and is normally refused indoors.
+#                     Set to 0 to allow shapeshifting indoors. Works with Classic.MountIndoorsRules:
+#                     mounts are still controlled by their own setting.
+#        Default:     1 - (Enabled, Vanilla Behaviour - Refused Indoors)
+#                     0 - (Disabled)
+
+Classic.ShapeshiftIndoorsRules = 1
 
 #    Classic.SecuredBagSlotsForAll
 #        Description: Every account gets the 4 extra backpack slots (and no "attach an Authenticator" prompt) that the
@@ -5316,10 +5545,12 @@ Classic.SecuredBagSlotsForAll = 1
 #        Description: Vanilla creatures take their base health from the curve fit to sniffed official Forever creatures
 #                     (creature_classic_classlevelstats.health_forever) instead of the VMaNGOS curve. One curve for all
 #                     classes: against VMaNGOS at level 60, warrior-class mobs have 43% more health and mage-class 104% more.
-#        Default:     0 - (Disabled, VMaNGOS curve)
-#                     1 - (Enabled, Forever curve)
+#                     Matches live Forever exactly (checked 8 December 2026 on five level 35-41 mobs). Raids only when
+#                     Classic.CreatureHealth.Raids = 1.
+#        Default:     1 - (Enabled, Forever curve)
+#                     0 - (Disabled, VMaNGOS curve)
 
-Classic.ForeverCreatureHealth = 0
+Classic.ForeverCreatureHealth = 1
 
 #    Classic.ForeverKillXp
 #        Description: Mobs below the player's level give kill XP from the mob's own base (5 * mob level + 45) instead of the
@@ -5368,14 +5599,27 @@ Classic.Respawn.Level31to60Pct = 100
 #    Classic.CreatureHealth.RaiseFromLevel
 #    Classic.CreatureHealth.RaiseAt60Pct
 #    Classic.CreatureHealth.Raids
-#        Description: WoW Forever gave higher level creatures more health. Vanilla creatures above RaiseFromLevel get more
-#                     health, rising in a straight line to RaiseAt60Pct percent more at level 60 (defaults: +5% at 30,
-#                     +10% at 40, +20% at 60). Raids only when Classic.CreatureHealth.Raids = 1. RaiseAt60Pct = 0 = off.
-#        Default:     20 / 20 / 0
+#        Description: An older estimate of Forever's higher creature health, from before the Forever curve above was checked
+#                     against live; live has no such extra rise, so it is off. Vanilla creatures above RaiseFromLevel get
+#                     more health, rising in a straight line to RaiseAt60Pct percent more at level 60 (20 gives +5% at 30,
+#                     +10% at 40, +20% at 60). Raids only when Classic.CreatureHealth.Raids = 1, which also lets raids use
+#                     the Forever curve. RaiseAt60Pct = 0 = off.
+#        Default:     20 / 0 / 0
 
 Classic.CreatureHealth.RaiseFromLevel = 20
-Classic.CreatureHealth.RaiseAt60Pct = 20
+Classic.CreatureHealth.RaiseAt60Pct = 0
 Classic.CreatureHealth.Raids = 0
+
+#    Classic.EnemyDamage.OutdoorPct
+#    Classic.EnemyDamage.HighDungeonPct
+#        Description: Blizzard's hotfix of 1 December 2026, which goes along with 15 health per point of stamina: enemies in the
+#                     open world do OutdoorPct percent more damage to players and their pets, and enemies in the level 50+
+#                     dungeons (Blackrock Spire, Blackrock Depths, Scholomance, Stratholme, Dire Maul, Blackmaw Hold, Shaper's
+#                     Terrace) HighDungeonPct percent more. Raids and lower dungeons are unchanged. 0 = off.
+#        Default:     20 / 10
+
+Classic.EnemyDamage.OutdoorPct = 20
+Classic.EnemyDamage.HighDungeonPct = 10
 
 #    Forever.VanillaAoE
 #        Description: Puts the two AoE spells WoW Forever reworked back to vanilla 1.12.
@@ -5395,6 +5639,14 @@ Forever.VanillaAoE = 0
 #                     1 - (Enabled, old behaviour)
 
 Classic.AutoEquipNewBags = 0
+
+#    Classic.StackResourceTracking
+#        Description: Find Herbs, Find Minerals and Find Treasure stay on together, and alongside one creature tracking
+#                     (Track Beasts, Sense Undead...), instead of one tracker at a time. Needs a restart.
+#        Default:     0 - (Disabled, WoW Forever: one tracker at a time; the dwarf racial Find Treasure stacks on top)
+#                     1 - (Enabled, every resource tracking stacks)
+
+Classic.StackResourceTracking = 0
 
 #    Classic.FirstTagOwnsMob
 #        Description: Classic mob tagging. The first player or bot to hit a mob owns it, together with their group: only

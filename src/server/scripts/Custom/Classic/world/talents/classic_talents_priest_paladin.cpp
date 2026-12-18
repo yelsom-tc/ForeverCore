@@ -566,7 +566,8 @@ class classic_spell_pri_dark_inspiration_mind_flay : public AuraScript
 // 1309595, 1309633, 1309635, 1309636 - Shadow Word: Death: "If your target is not killed by Shadow Word: Death, you take backlash damage
 // equal to $s3% of your maximum health." Effect 2 holds the percent (30) as a dummy, so the priest never took the backlash. After the hit,
 // a target still alive deals the priest that share of maximum health as Shadow damage from the priest (tooltip; wowsims/forever, MIT,
-// sim/priest/shadow_word_death.go deals it on every cast; no log reading).
+// sim/priest/shadow_word_death.go deals it on every cast; no log reading). Only a Shadow Word: Death that lands does it: AfterHit also runs
+// for a miss or a full resist, and live Forever leaves the priest unhurt then (checked on live 12-03).
 class classic_spell_pri_shadow_word_death_backlash : public SpellScript
 {
     bool Validate(SpellInfo const* spellInfo) override
@@ -574,11 +575,16 @@ class classic_spell_pri_shadow_word_death_backlash : public SpellScript
         return ValidateSpellEffect({ { spellInfo->Id, EFFECT_2 } });
     }
 
+    void HandleDamageLanded(SpellEffIndex /*effIndex*/)
+    {
+        _landed = true;
+    }
+
     void HandleAfterHit()
     {
         Unit* priest = GetCaster();
         Unit* target = GetHitUnit();
-        if (!priest || !priest->IsAlive() || (target && !target->IsAlive()))
+        if (!_landed || !priest || !priest->IsAlive() || (target && !target->IsAlive()))
             return;
 
         int32 const percent = GetEffectInfo(EFFECT_2).CalcValueAsInt(priest);
@@ -594,8 +600,11 @@ class classic_spell_pri_shadow_word_death_backlash : public SpellScript
 
     void Register() override
     {
+        OnEffectHitTarget += SpellEffectFn(classic_spell_pri_shadow_word_death_backlash::HandleDamageLanded, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
         AfterHit += SpellHitFn(classic_spell_pri_shadow_word_death_backlash::HandleAfterHit);
     }
+
+    bool _landed = false;
 };
 
 // 1277324-1277328 - Dark Sacrifice: "Cannibalize $o1 of your own Health over $d to gain ${$o2+$SPI} Mana." Effect 0 (the health) is a
@@ -798,6 +807,10 @@ public:
 
     void OnUnitDeath(Unit* victim, Unit* /*killer*/) override
     {
+        // Blizzard, build 70755: "Devouring Contagion no longer spreads Devouring Plague if it is spreading from a critter."
+        if (victim->GetCreatureType() == CREATURE_TYPE_CRITTER)
+            return;
+
         std::vector<std::pair<ObjectGuid, std::pair<uint32, int32>>> plagues;
         for (AuraEffect const* leech : victim->GetAuraEffectsByType(SPELL_AURA_PERIODIC_LEECH))
         {
@@ -1309,7 +1322,15 @@ class classic_spell_pal_sanctified_judgement : public SpellScript
             if (!GetClassicSealJudgement(auraId) || aurApp->GetBase()->GetCasterGUID() != caster->GetGUID())
                 continue;
 
-            int32 mana = CalculatePct(GetClassicBaseManaCost(aurApp->GetBase()->GetSpellInfo(), caster), pct->GetAmount());
+            // WoW Forever hotfix of 3 December 2026: it "restored more Mana than intended when talented into Benediction". The return
+            // is a share of the seal's cost as the paladin pays it, so the cost mods (Benediction) apply first. From Everlake core
+            // 6b9dfa4c (GPL), with thanks.
+            SpellInfo const* sealInfo = aurApp->GetBase()->GetSpellInfo();
+            int32 sealCost = GetClassicBaseManaCost(sealInfo, caster);
+            if (Player* modOwner = caster->GetSpellModOwner())
+                modOwner->ApplySpellMod(sealInfo, SpellModOp::PowerCost0, sealCost);
+
+            int32 mana = CalculatePct(sealCost, pct->GetAmount());
             if (mana > 0)
                 caster->CastSpell(caster, SPELL_PAL_SANCTIFIED_JUDGEMENT_ENERGIZE, CastSpellExtraArgs(TRIGGERED_FULL_MASK)
                     .SetTriggeringSpell(GetSpell()).AddSpellBP0(mana));
@@ -1369,8 +1390,13 @@ class classic_spell_pal_improved_seal_of_fury : public AuraScript
 //   target by up to X and the effect Flash of Light spells used on the target by up to Y". Effect 0 is the Holy Light bonus, effect 1 the
 //   Flash of Light bonus; the best blessing on the target counts (no stacking between paladins), scaled by the heal coefficient (vanilla).
 // - 412019 Sacred Shield: Flash of Light gets the shield's crit bonus (412018 effect 1, +50%) on targets with the paladin's Sacred Shield.
+// - 28851 Libram of Light (items 23006 and 23204): "Increases healing done by Flash of Light by up to 83." The equip aura is a dummy nothing
+//   read, so the libram gave nothing. Its amount is the paladin's own bonus healing for Flash of Light, scaled by the heal coefficient like
+//   the blessing (wowsims/forever, MIT, sim/paladin/item_librams.go). Credit: Everlake (buildthehomelab, GPL-3) found it first.
 class classic_spell_pal_holy_light_flash_of_light : public SpellScript
 {
+    static constexpr uint32 SPELL_ITEM_LIBRAM_OF_LIGHT = 28851;
+
     static bool IsHolyLight(SpellInfo const* spellInfo)
     {
         return (spellInfo->SpellFamilyFlags[0] & 0x80000000) != 0;
@@ -1391,6 +1417,10 @@ class classic_spell_pal_holy_light_flash_of_light : public SpellScript
         for (AuraEffect const* aurEff : victim->GetAuraEffectsByType(SPELL_AURA_DUMMY))
             if (aurEff->GetEffIndex() == blessingEffect && IsBlessingOfLight(aurEff->GetId()))
                 bonus = std::max(bonus, aurEff->GetAmountAsInt());
+
+        if (!IsHolyLight(GetSpellInfo()))
+            if (AuraEffect const* libram = GetCaster()->GetAuraEffect(SPELL_ITEM_LIBRAM_OF_LIGHT, EFFECT_0))
+                bonus += libram->GetAmountAsInt();
 
         if (bonus > 0)
             flatMod += int32(bonus * spellEffectInfo.BonusCoefficient);
@@ -1689,6 +1719,24 @@ class classic_spell_pal_forbearance : public SpellScript
     }
 };
 
+// 1311015 - Templar's Bulwark: "grants you an absorb shield equal to $s1% of your maximum health". The client data holds the percent (100) as the
+// absorb's base points, so with no script the shield absorbed a flat 100 damage (Discord, Dumpins). Forbearance comes from
+// classic_spell_pal_forbearance, bound to this spell as well.
+class classic_spell_pal_templars_bulwark : public AuraScript
+{
+    void CalcAmount(AuraEffect const* /*aurEff*/, SpellEffectValue& amount, bool& canBeRecalculated)
+    {
+        canBeRecalculated = false;
+        if (Unit* caster = GetCaster())
+            amount = CalculatePct(caster->GetMaxHealth(), GetEffectInfo(EFFECT_0).CalcValue(caster));
+    }
+
+    void Register() override
+    {
+        DoEffectCalcAmount += AuraEffectCalcAmountFn(classic_spell_pal_templars_bulwark::CalcAmount, EFFECT_0, SPELL_AURA_SCHOOL_ABSORB);
+    }
+};
+
 // Rank of a talent: Forever's talents are trait nodes with one spell, the ranks are held on the node entry of the active spec's trait config.
 // Returns 0 when the player does not have the talent.
 static int32 GetClassicTalentRank(Player const* player, uint32 spellId)
@@ -1781,11 +1829,43 @@ class classic_spell_pri_holy_binding : public SpellScript
     }
 };
 
+// 2812, 10318 - Holy Wrath: "Sends bolts of holy power in all directions, causing $s1 Holy damage to all Undead and Demon targets within
+// $a1 yds and stunning them for $429147d." 429145, 429146 (the all-targets version): "... and Stunning Demon and Undead targets for
+// $429147d." Both have only the damage effect; the stun 429147 (SPELL_AURA_MOD_STUN) is the server's to apply.
+class classic_spell_pal_holy_wrath_stun : public SpellScript
+{
+    static constexpr uint32 SPELL_PAL_HOLY_WRATH_STUN = 429147;
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_PAL_HOLY_WRATH_STUN });
+    }
+
+    void HandleAfterHit()
+    {
+        Unit* target = GetHitUnit();
+        if (!target || !target->IsAlive())
+            return;
+
+        uint32 const creatureType = target->GetCreatureType();
+        if (creatureType != CREATURE_TYPE_UNDEAD && creatureType != CREATURE_TYPE_DEMON)
+            return;
+
+        GetCaster()->CastSpell(target, SPELL_PAL_HOLY_WRATH_STUN, CastSpellExtraArgs(TRIGGERED_FULL_MASK).SetTriggeringSpell(GetSpell()));
+    }
+
+    void Register() override
+    {
+        AfterHit += SpellHitFn(classic_spell_pal_holy_wrath_stun::HandleAfterHit);
+    }
+};
+
 void AddSC_classic_spells_priest();
 
 void AddSC_classic_talents_priest_paladin()
 {
     AddSC_classic_spells_priest();
+    RegisterSpellScript(classic_spell_pal_holy_wrath_stun);
     RegisterSpellScript(classic_spell_pri_holy_binding);
     // Priest
     RegisterSpellScript(classic_spell_pri_inspiration);
@@ -1831,5 +1911,6 @@ void AddSC_classic_talents_priest_paladin()
     RegisterSpellScript(classic_spell_pal_oath_of_light_heal);
     RegisterSpellScript(classic_spell_pal_sacred_shield);
     RegisterSpellScript(classic_spell_pal_forbearance);
+    RegisterSpellScript(classic_spell_pal_templars_bulwark);
     RegisterSpellScript(classic_spell_pal_illumination);
 }

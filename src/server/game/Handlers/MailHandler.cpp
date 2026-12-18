@@ -34,6 +34,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "RealmList.h"
+#include "ScriptMgr.h"
 #include "World.h"
 #ifdef ELUNA
 #include "LuaEngine.h"
@@ -371,6 +372,9 @@ void WorldSession::HandleSendMail(WorldPackets::Mail::SendMail& sendMail)
 
         player->SaveInventoryAndGoldToDB(trans);
         CharacterDatabase.CommitTransaction(trans);
+
+        sScriptMgr->OnPlayerMailSent(player, receiverGuid, mailInfo.Mailbox, mailInfo.Subject, mailInfo.Body,
+            uint64(mailInfo.SendMoney), uint64(mailInfo.Cod), !mailInfo.Attachments.empty());
     };
 
     if (Player* receiver = ObjectAccessor::FindConnectedPlayer(receiverGuid))
@@ -429,6 +433,13 @@ void WorldSession::HandleMailDelete(WorldPackets::Mail::MailDelete& mailDelete)
         }
 
         m->state = MAIL_STATE_DELETED;
+
+        // Save the delete at once, as taking money or an item does. Left to the next character save, it was lost whenever the
+        // worldserver stopped first (a repack's server window closed, a crash), and the deleted letters came back at the next login
+        // (row 695: emptied auction house letters returning every login).
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        player->_SaveMail(trans);
+        CharacterDatabase.CommitTransaction(trans);
     }
     player->SendMailResult(mailDelete.MailID, MAIL_DELETED, MAIL_OK);
 }

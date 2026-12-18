@@ -69,7 +69,7 @@ std::array<uint8, 32> const WorldSocket::EncryptionKeySeed = { 0x71, 0xC9, 0xED,
 
 WorldSocket::WorldSocket(Trinity::Net::IoContextTcpSocket&& socket) : BaseSocket(std::move(socket)),
     _type(CONNECTION_TYPE_REALM), _key(0), _serverChallenge(), _sessionKey(), _encryptKey(), _overSpeedPings(0),
-    _worldSession(nullptr), _authed(false), _canRequestHotfixes(true), _clientBuild(0), _authDeadline(TimePoint::max()), _headerBuffer(sizeof(IncomingPacketHeader)), _sendBufferSize(4096), _compressionStream(nullptr)
+    _worldSession(nullptr), _authed(false), _encryptAckState(0), _canRequestHotfixes(true), _clientBuild(0), _authDeadline(TimePoint::max()), _headerBuffer(sizeof(IncomingPacketHeader)), _sendBufferSize(4096), _compressionStream(nullptr)
 {
 }
 
@@ -393,7 +393,7 @@ bool WorldSocket::ReadHeaderHandler()
         // CMSG_HOTFIX_REQUEST can be much larger than normal packets, allow receiving it once per session
         // Classic: the header carries the client's own opcode number (0x440011); a new client build with an empty hotfix
         // cache asks for every hotfix at once (66 KB for 70235)
-        if (ClassicOpcodes::TranslateClientOpcode(header->EncryptedOpcode, _clientBuild) != CMSG_HOTFIX_REQUEST || header->Size > 0x100000 || !_canRequestHotfixes)
+        if (ClassicOpcodes::TranslateClientOpcode(header->EncryptedOpcode, _clientBuild) != CMSG_HOTFIX_REQUEST || !header->IsValidLargeSize() || !_canRequestHotfixes)
         {
             TC_LOG_ERROR("network", "WorldSocket::ReadHeaderHandler(): client {} sent malformed packet (size: {}, opcode {})",
                 GetRemoteIpAddress(), header->Size, uint32(header->EncryptedOpcode));
@@ -974,9 +974,10 @@ void WorldSocket::LoadSessionPermissionsCallback(PreparedQueryResult result)
 
 void WorldSocket::SendEnterEncryptedMode()
 {
+    _encryptAckState = 1;
     WorldPackets::Auth::EnterEncryptedMode enterEncryptedMode(_encryptKey, true);
     // Classic (1.60+) clients pick the Ed25519 public key used to verify this packet by RegionGroup
-    enterEncryptedMode.RegionGroup = sConfigMgr->GetIntDefault("Network.EnterEncryptedModeRegionGroup", 0);
+    enterEncryptedMode.RegionGroup = sConfigMgr->GetIntDefault("Network.EnterEncryptedModeRegionGroup", 8);
     SendPacketAndLogOpcode(*enterEncryptedMode.Write());
 }
 
@@ -1060,9 +1061,10 @@ void WorldSocket::HandleAuthContinuedSessionCallback(WorldPackets::Auth::AuthCon
     // only first 32 bytes of the hmac are used
     memcpy(_encryptKey.data(), encryptKeyGen.GetDigest().data(), 32);
 
+    _encryptAckState = 1;
     WorldPackets::Auth::EnterEncryptedMode enterEncryptedMode(_encryptKey, true);
     // Classic (1.60+) clients pick the Ed25519 public key used to verify this packet by RegionGroup
-    enterEncryptedMode.RegionGroup = sConfigMgr->GetIntDefault("Network.EnterEncryptedModeRegionGroup", 0);
+    enterEncryptedMode.RegionGroup = sConfigMgr->GetIntDefault("Network.EnterEncryptedModeRegionGroup", 8);
     SendPacketAndLogOpcode(*enterEncryptedMode.Write());
     AsyncRead(Trinity::Net::InvokeReadHandlerCallback<WorldSocket>{ .Socket = this });
 }
@@ -1152,6 +1154,15 @@ WorldSocket::ReadDataHandlerResult WorldSocket::HandleConnectToFailed(WorldPacke
 WorldSocket::ReadDataHandlerResult WorldSocket::HandleEnterEncryptedModeAck()
 {
     LogOpcodeText(CMSG_ENTER_ENCRYPTED_MODE_ACK);
+
+    // TrinityCore 8e791d03e: only one ack, and only after this connection was sent SMSG_ENTER_ENCRYPTED_MODE (after auth).
+    // An ack before auth added a null session to the world; a second one added the session twice.
+    uint8 expected = 1;
+    if (!_encryptAckState.compare_exchange_strong(expected, 2))
+    {
+        TC_LOG_ERROR("network", "WorldSocket::ReadDataHandler: received unexpected CMSG_ENTER_ENCRYPTED_MODE_ACK from {}", GetRemoteIpAddress());
+        return ReadDataHandlerResult::Error;
+    }
 
     _authCrypt.Init(_encryptKey);
     if (_type == CONNECTION_TYPE_REALM)

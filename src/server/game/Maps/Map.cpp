@@ -68,6 +68,8 @@
 #include "WorldStateMgr.h"
 #include "WorldStatePackets.h"
 #include <boost/heap/fibonacci_heap.hpp>
+#include <mutex>
+#include <set>
 #include <sstream>
 #ifdef ELUNA
 #include "LuaEngine.h"
@@ -961,8 +963,13 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
 
     if (player->IsInGrid())
         player->RemoveFromGrid();
-    else
-        ASSERT(remove); //maybe deleted in logoutplayer when player is not in a map
+    else if (!remove)
+    {
+        // The player is already out of the grid (for example a bot or a dead player caught by BattlegroundMap::RemoveAllPlayers when the
+        // battleground closes). This used to be ASSERT(remove) and took the whole server down; the player is out of the world and the grid
+        // either way, so log it and let the caller go on with the teleport.
+        TC_LOG_ERROR("maps", "Map::RemovePlayerFromMap: {} is not in a grid of map {} (instance {}), removed without remove flag", player->GetGUID().ToString(), GetId(), GetInstanceId());
+    }
 
     if (remove)
         DeleteFromWorld(player);
@@ -1853,6 +1860,17 @@ void Map::AddDoor(GameObject* door)
 {
     _doors.insert(door);
     _closedDoorsChanged = true;
+    // A door with no collision model is not in the closed doors (PublishClosedDoors) nor in line of sight: everything walks and plans
+    // through it shut. Said once per map and entry, as "server": the stock config shows its INFO lines, not those of "maps".
+    if (!door->m_model)
+    {
+        static std::mutex s_mutex;
+        static std::set<std::pair<uint32, uint32>> s_said;
+        std::scoped_lock lock(s_mutex);
+        if (s_said.emplace(GetId(), door->GetEntry()).second)
+            TC_LOG_INFO("server", "Map {}: door {} ({}, display {}) has no collision model, so paths and line of sight go through it shut",
+                GetId(), door->GetEntry(), door->GetGOInfo()->name, door->GetDisplayId());
+    }
 }
 
 void Map::RemoveDoor(GameObject* door)
@@ -3177,8 +3195,8 @@ TransferAbortParams InstanceMap::CannotEnter(Player* player)
     if (player->IsGameMaster())
         return Map::CannotEnter(player);
 
-    // cannot enter if the instance is full (player cap), GMs don't count
-    uint32 maxPlayers = GetMaxPlayers();
+    // cannot enter if the instance is full (player cap, raised by Instance.MaxPlayers.*), GMs don't count
+    uint32 maxPlayers = GetPlayerCapacity();
     if (GetPlayersCountExceptGMs() >= maxPlayers)
     {
         TC_LOG_WARN("maps", "MAP: Instance '{}' of map '{}' cannot have more than '{}' players. Player '{}' rejected", GetInstanceId(), GetMapName(), maxPlayers, player->GetName());
@@ -3187,7 +3205,7 @@ TransferAbortParams InstanceMap::CannotEnter(Player* player)
 
     // cannot enter while an encounter is in progress (unless this is a relog, in which case it is permitted); a companion bot is let in:
     // its owner calls it to the fight (otherwise the whole companion group stays outside "encounter in progress" while the owner is inside)
-    if (!player->IsLoading() && !player->GetSession()->IsBot() && IsRaid() && GetInstanceScript() && GetInstanceScript()->IsEncounterInProgress())
+    if (!player->IsLoading() && !player->GetSession()->IsBot() && IsRaid() && IsEncounterInProgress())
         return TRANSFER_ABORT_ZONE_IN_COMBAT;
 
     if (i_instanceLock)
@@ -3253,6 +3271,15 @@ bool InstanceMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/)
 
     BindPlayerOnEntry(player);
 
+    // Instance.KeepDungeonProgress: remember the dungeon copy this player is in, so that after a restart they (and their group) get it back
+    if (KeepsDungeonProgress() && !player->GetSession()->IsBot())
+    {
+        bool const firstPlayer = !sInstanceLockMgr.IsKeptDungeonInstance(GetId(), GetInstanceId());
+        sInstanceLockMgr.SetDungeonProgressOwner(player->GetGUID(), GetId(), GetInstanceId());
+        if (firstPlayer && i_data)
+            sInstanceLockMgr.SaveDungeonProgress(GetInstanceId(), GetId(), GetDifficultyID(), i_data->GetSaveData(), false);
+    }
+
     return true;
 }
 
@@ -3284,10 +3311,35 @@ void InstanceMap::BindPlayerOnEntry(Player* player)
 
 bool InstanceMap::PersistsRespawnTimes() const
 {
+    // Instance.KeepDungeonProgress: killed creatures of a kept dungeon stay dead over a restart (until their normal respawn time)
+    if (KeepsDungeonProgress())
+        return true;
+
     if (!IsRaid() || !sWorld->getBoolConfig(CONFIG_INSTANCE_PERSIST_RAID_TRASH) || !i_instanceLock || i_instanceLock->IsExpired())
         return false;
 
     return i_respawnsPersisted || !i_instanceLock->IsNew();
+}
+
+bool InstanceMap::KeepsDungeonProgress() const
+{
+    if (!sWorld->getBoolConfig(CONFIG_INSTANCE_KEEP_DUNGEON_PROGRESS) || IsBattlegroundOrArena())
+        return false;
+
+    MapDifficultyEntry const* mapDifficulty = GetMapDifficulty();
+    return mapDifficulty && !mapDifficulty->HasResetSchedule();
+}
+
+void InstanceMap::SaveDungeonProgress(bool synchronous /*= false*/)
+{
+    if (!KeepsDungeonProgress() || !i_data)
+        return;
+
+    // only instances a real player has been in are kept (AddPlayerToMap); a copy only bots or a script ever loaded has nothing to keep
+    if (!sInstanceLockMgr.IsKeptDungeonInstance(GetId(), GetInstanceId()))
+        return;
+
+    sInstanceLockMgr.SaveDungeonProgress(GetInstanceId(), GetId(), GetDifficultyID(), i_data->GetSaveData(), synchronous);
 }
 
 void InstanceMap::Update(uint32 t_diff)
@@ -3360,31 +3412,68 @@ void InstanceMap::CreateInstanceData()
         }
     }
 
-    if (!i_data)
-        return;
-
     if (!i_instanceLock || i_instanceLock->IsNew())
     {
-        i_data->Create();
+        // Instance.KeepDungeonProgress: this dungeon was running when the server went down; pick its state up again
+        if (KeepsDungeonProgress())
+        {
+            if (Optional<InstanceLockMgr::KeptDungeonProgress> kept = sInstanceLockMgr.GetKeptDungeonProgress(GetInstanceId(), GetId()))
+            {
+                i_dungeonProgressRestored = true;
+                i_savedData = kept->Data;
+                TC_LOG_INFO("maps", "Instance.KeepDungeonProgress: map {} ({}) instance {} restored from kept progress \"{}\"",
+                    GetId(), GetMapName(), GetInstanceId(), i_savedData);
+                if (i_data)
+                {
+                    if (!i_savedData.empty())
+                        i_data->Load(i_savedData.c_str());
+                    else
+                        i_data->Create();
+                }
+                return;
+            }
+        }
+
+        if (i_data)
+            i_data->Create();
         return;
     }
 
     MapDb2Entries entries{ GetEntry(), GetMapDifficulty() };
     if (!entries.IsInstanceIdBound() && !IsRaid() && !entries.MapDifficulty->IsRestoringDungeonState() && i_owningGroupRef.isValid())
     {
-        i_data->Create();
+        if (i_data)
+            i_data->Create();
         return;
     }
 
+    // an existing save is restored from the lock; keep its payload for the load hook even when no script claims it
     InstanceLockData const* lockData = i_instanceLock->GetInstanceInitializationData();
+    i_savedData = lockData->Data;
+
+    if (!i_data)
+        return;
+
     i_data->SetEntranceLocation(lockData->EntranceWorldSafeLocId);
-    if (!lockData->Data.empty())
+    if (!i_savedData.empty())
     {
         TC_LOG_DEBUG("maps", "Loading instance data for `{}` with id {}", isElunaAI ? "ElunaAI" : sObjectMgr->GetScriptName(i_script_id), i_InstanceId);
-        i_data->Load(lockData->Data.c_str());
+        i_data->Load(i_savedData.c_str());
     }
     else
         i_data->Create();
+}
+
+void InstanceMap::NotifyInstanceLoad()
+{
+    sScriptMgr->OnInstanceMapLoad(this, i_savedData.empty() ? nullptr : i_savedData.c_str());
+    i_savedData.clear();
+    i_savedData.shrink_to_fit();
+}
+
+bool InstanceMap::IsEncounterInProgress()
+{
+    return (i_data && i_data->IsEncounterInProgress()) || sScriptMgr->OnInstanceEncounterCheck(this);
 }
 
 void InstanceMap::TrySetOwningGroup(Group* group)
@@ -3806,6 +3895,13 @@ uint32 InstanceMap::GetMaxPlayers() const
         return mapDiff->MaxPlayers;
 
     return GetEntry()->MaxPlayers;
+}
+
+uint32 InstanceMap::GetPlayerCapacity() const
+{
+    uint32 const own = GetMaxPlayers();
+    uint32 const configured = sWorld->getIntConfig(IsRaid() ? CONFIG_INSTANCE_MAX_PLAYERS_RAID : CONFIG_INSTANCE_MAX_PLAYERS_DUNGEON);
+    return std::max(own, configured);
 }
 
 TeamId InstanceMap::GetTeamIdInInstance() const
@@ -4336,7 +4432,13 @@ void Map::SendZoneDynamicInfo(uint32 zoneId, Player* player) const
 {
     auto itr = _zoneDynamicInfo.find(zoneId);
     if (itr == _zoneDynamicInfo.end())
+    {
+        // A zone with no weather of its own is clear. Live sends that on every zone change; sending nothing left the client
+        // drawing the last zone's rain or snow (Discord 12-15: snow in Westfall after a snowy zone).
+        if (!player->HasAuraType(SPELL_AURA_FORCE_WEATHER))
+            Weather::SendFineWeatherUpdateToPlayer(player);
         return;
+    }
 
     if (uint32 music = itr->second.MusicId)
         player->SendDirectMessage(WorldPackets::Misc::PlayMusic(music).Write());

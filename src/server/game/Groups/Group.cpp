@@ -25,11 +25,14 @@
 #include "Formulas.h"
 #include "GameObject.h"
 #include "GameTime.h"
+#include "GroupFinderListings.h"
 #include "GroupMgr.h"
+#include "InstanceLockMgr.h"
 #include "Item.h"
 #include "LFGMgr.h"
 #include "Log.h"
 #include <algorithm>
+#include <set>
 #include "Loot.h"
 #include "MapManager.h"
 #include "MiscPackets.h"
@@ -39,6 +42,7 @@
 #include "PartyPackets.h"
 #include "Pet.h"
 #include "Player.h"
+#include "ScriptMgr.h"
 #include "UpdateData.h"
 #include "World.h"
 #include "WorldSession.h"
@@ -504,7 +508,10 @@ bool Group::AddMember(Player* player)
 
     SubGroupCounterIncrease(subGroup);
 
-    player->SetGroupInvite(nullptr);
+    // A player can be put in a group (a battleground's raid) with an invite of another group pending. That group keeps a list of the
+    // players it invited, which must not hold a player it would no longer be told is gone (a dangling pointer after logout).
+    if (Group* invitingGroup = player->GetGroupInvite())
+        invitingGroup->RemoveInvite(player);
     if (player->GetGroup())
     {
         if (isBGGroup() || isBFGroup()) // if player is in group and he is being added to BG raid group, then call SetBattlegroundRaid()
@@ -543,6 +550,7 @@ bool Group::AddMember(Player* player)
 
     SendUpdate();
     sScriptMgr->OnGroupAddMember(this, player->GetGUID());
+    GroupFinderListings::OnGroupChanged(this);       // a full group's Group Finder listing comes down (the client shows it delisted)
     RecentAllies::OnGroupJoin(this, player);         // Classic Social window, Allies tab
 
     player->SetGroupUpdateFlag(GROUP_UPDATE_FULL);
@@ -1407,6 +1415,20 @@ void Group::ResetInstances(InstanceResetMethod method, Player* notifyPlayer)
             default:
                 break;
         }
+    }
+
+    // Instance.KeepDungeonProgress: kept dungeons of the members that nobody has entered since the restart are not loaded, so the
+    // group does not own them yet; drop them as a reset would
+    if (method == InstanceResetMethod::Manual || method == InstanceResetMethod::OnChangeDifficulty)
+    {
+        std::set<uint32> resetMaps;
+        for (MemberSlot const& member : m_memberSlots)
+            for (uint32 mapId : sInstanceLockMgr.ForgetUnloadedDungeonProgress(member.guid))
+                resetMaps.insert(mapId);
+
+        if (notifyPlayer && method == InstanceResetMethod::Manual)
+            for (uint32 mapId : resetMaps)
+                notifyPlayer->SendResetInstanceSuccess(mapId);
     }
 }
 

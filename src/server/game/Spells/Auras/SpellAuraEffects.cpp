@@ -127,7 +127,7 @@ NonDefaultConstructible<pAuraEffectHandler> AuraEffectHandler[TOTAL_AURAS]=
     &AuraEffect::HandleAuraModBlockPercent,                       // 51 SPELL_AURA_MOD_BLOCK_PERCENT
     &AuraEffect::HandleAuraModWeaponCritPercent,                  // 52 SPELL_AURA_MOD_WEAPON_CRIT_PERCENT
     &AuraEffect::HandleNoImmediateEffect,                         // 53 SPELL_AURA_PERIODIC_LEECH implemented in AuraEffect::PeriodicTick
-    &AuraEffect::HandleNoImmediateEffect,                         // 54 SPELL_AURA_MOD_HIT_CHANCE implemented in Unit::MeleeSpellMissChance
+    &AuraEffect::HandleModHitChance,                              // 54 SPELL_AURA_MOD_HIT_CHANCE implemented in Unit::MeleeSpellMissChance
     &AuraEffect::HandleModSpellHitChance,                         // 55 SPELL_AURA_MOD_SPELL_HIT_CHANCE
     &AuraEffect::HandleAuraTransform,                             // 56 SPELL_AURA_TRANSFORM
     &AuraEffect::HandleModSpellCritChance,                        // 57 SPELL_AURA_MOD_SPELL_CRIT_CHANCE
@@ -620,7 +620,7 @@ NonDefaultConstructible<pAuraEffectHandler> AuraEffectHandler[TOTAL_AURAS]=
     &AuraEffect::HandleNULL,                                      //544
     &AuraEffect::HandleSetCantSwim,                               //545 SPELL_AURA_MOVE_SET_CANT_SWIM
     &AuraEffect::HandleNULL,                                      //546
-    &AuraEffect::HandleNULL,                                      //547
+    &AuraEffect::HandleNoImmediateEffect,                         //547 SPELL_AURA_MOD_CRIT_DAMAGE_PCT_VERSUS implemented in Unit::CalculateMeleeDamage, Unit::CalculateSpellDamageTaken and Unit::SpellCriticalDamageBonus
     &AuraEffect::HandleNULL,                                      //548
     &AuraEffect::HandleNULL,                                      //549
     &AuraEffect::HandleNULL,                                      //550
@@ -1559,8 +1559,13 @@ void AuraEffect::HandleShapeshiftBoosts(Unit* target, bool apply) const
             spellId = 5421;
             break;
         case FORM_BEAR_FORM:
-        case FORM_DIRE_BEAR_FORM:
             spellId = 1178;
+            spellId2 = 21178;
+            spellId3 = 106829;
+            spellId4 = 106899;
+            break;
+        case FORM_DIRE_BEAR_FORM:
+            spellId = 9635; // Dire Bear Form (Passive): 360% armor from items and its own health and attack power (Bear Form's 1178 has 180%)
             spellId2 = 21178;
             spellId3 = 106829;
             spellId4 = 106899;
@@ -1607,17 +1612,11 @@ void AuraEffect::HandleShapeshiftBoosts(Unit* target, bool apply) const
 
     if (apply)
     {
-        if (spellId)
-            target->CastSpell(target, spellId, this);
-
-        if (spellId2)
-            target->CastSpell(target, spellId2, this);
-
-        if (spellId3)
-            target->CastSpell(target, spellId3, this);
-
-        if (spellId4)
-            target->CastSpell(target, spellId4, this);
+        // Several of these form passives (106829/106899 bear, 107903 shadowform and others from later expansions) are not in the
+        // 1.60.1 client data: cast only the ones that exist instead of logging an unknown spell on every shapeshift
+        for (uint32 formSpellId : { spellId, spellId2, spellId3, spellId4 })
+            if (formSpellId && sSpellMgr->GetSpellInfo(formSpellId, DIFFICULTY_NONE))
+                target->CastSpell(target, formSpellId, this);
 
         if (target->GetTypeId() == TYPEID_PLAYER)
         {
@@ -1721,21 +1720,37 @@ void AuraEffect::HandleModInvisibility(AuraApplication const* aurApp, uint8 mode
     Unit* target = aurApp->GetTarget();
     InvisibilityType type = InvisibilityType(GetMiscValue());
 
+    // A negative amount takes invisibility away instead of giving it (Classic: Rift Spawn Becomes Visible 9738 and Cantation of
+    // Manifestation 9095 are -1000 on the type that Rift Spawn Invisibility 9093 gives). Such an aura only lowers the value: it
+    // must not make the unit invisible itself, and it must not keep the type invisible once the real invisibility is gone.
+    // Only auras that really hide the unit set the type, the client's invisible look and the glow.
+    bool const hides = GetAmountAsInt() > 0;
+    auto hasHidingAura = [target](Optional<InvisibilityType> ofType)
+    {
+        for (AuraEffect const* aurEff : target->GetAuraEffectsByType(SPELL_AURA_MOD_INVISIBILITY))
+            if (aurEff->GetAmountAsInt() > 0 && (!ofType || InvisibilityType(aurEff->GetMiscValue()) == *ofType))
+                return true;
+        return false;
+    };
+
     if (apply)
     {
-        // apply glow vision
-        if (type == INVISIBILITY_GENERAL)
-            if (Player* playerTarget = target->ToPlayer())
-                playerTarget->AddAuraVision(PLAYER_FIELD_BYTE2_INVISIBILITY_GLOW);
+        if (hides)
+        {
+            // apply glow vision
+            if (type == INVISIBILITY_GENERAL)
+                if (Player* playerTarget = target->ToPlayer())
+                    playerTarget->AddAuraVision(PLAYER_FIELD_BYTE2_INVISIBILITY_GLOW);
 
-        target->m_invisibility.AddFlag(type);
+            target->m_invisibility.AddFlag(type);
+            target->SetVisFlag(UNIT_VIS_FLAGS_INVISIBLE);
+        }
+
         target->m_invisibility.AddValue(type, GetAmountAsInt());
-
-        target->SetVisFlag(UNIT_VIS_FLAGS_INVISIBLE);
     }
     else
     {
-        if (!target->HasAuraTypeWithMiscvalue(SPELL_AURA_MOD_INVISIBILITY, type))
+        if (!hasHidingAura(type))
             target->m_invisibility.DelFlag(type);
 
         // if not have invisibility auras of type INVISIBILITY_GENERAL
@@ -1744,14 +1759,14 @@ void AuraEffect::HandleModInvisibility(AuraApplication const* aurApp, uint8 mode
             if (Player* playerTarget = target->ToPlayer())
                 playerTarget->RemoveAuraVision(PLAYER_FIELD_BYTE2_INVISIBILITY_GLOW);
 
-        if (!target->HasAuraType(SPELL_AURA_MOD_INVISIBILITY))
+        if (!hasHidingAura({}))
             target->RemoveVisFlag(UNIT_VIS_FLAGS_INVISIBLE);
 
         target->m_invisibility.AddValue(type, -GetAmountAsInt());
     }
 
     // call functions which may have additional effects after changing state of unit
-    if (apply && (mode & AURA_EFFECT_HANDLE_REAL))
+    if (apply && hides && (mode & AURA_EFFECT_HANDLE_REAL))
     {
         // drop flag at invisibiliy in bg
         target->RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags::StealthOrInvis);
@@ -1795,20 +1810,35 @@ void AuraEffect::HandleModStealth(AuraApplication const* aurApp, uint8 mode, boo
     Unit* target = aurApp->GetTarget();
     StealthType type = StealthType(GetMiscValue());
 
+    // A negative amount is a stealth penalty (Touch of Zanzil -50, Spotted -100): it lowers the stealth of a unit that
+    // stealths, it does not stealth the unit. Only a positive amount sets the stealth flag, the creeping walk and the
+    // stealth vision, and drops what stealth drops.
+    bool const stealths = GetAmountAsInt() > 0;
+    auto hasStealthingAura = [target, type]()
+    {
+        for (AuraEffect const* aurEff : target->GetAuraEffectsByType(SPELL_AURA_MOD_STEALTH))
+            if (aurEff->GetMiscValue() == int32(type) && aurEff->GetAmountAsInt() > 0)
+                return true;
+        return false;
+    };
+
     if (apply)
     {
-        target->m_stealth.AddFlag(type);
         target->m_stealth.AddValue(type, GetAmountAsInt());
 
-        target->SetVisFlag(UNIT_VIS_FLAGS_STEALTHED);
-        if (Player * playerTarget = target->ToPlayer())
-            playerTarget->AddAuraVision(PLAYER_FIELD_BYTE2_STEALTH);
+        if (stealths)
+        {
+            target->m_stealth.AddFlag(type);
+            target->SetVisFlag(UNIT_VIS_FLAGS_STEALTHED);
+            if (Player * playerTarget = target->ToPlayer())
+                playerTarget->AddAuraVision(PLAYER_FIELD_BYTE2_STEALTH);
+        }
     }
     else
     {
         target->m_stealth.AddValue(type, -GetAmountAsInt());
 
-        if (!target->HasAuraTypeWithMiscvalue(SPELL_AURA_MOD_STEALTH, type))
+        if (!hasStealthingAura())
             target->m_stealth.DelFlag(type);
 
         if (!target->m_stealth.GetFlags())
@@ -1820,7 +1850,7 @@ void AuraEffect::HandleModStealth(AuraApplication const* aurApp, uint8 mode, boo
     }
 
     // call functions which may have additional effects after changing state of unit
-    if (apply && (mode & AURA_EFFECT_HANDLE_REAL))
+    if (apply && stealths && (mode & AURA_EFFECT_HANDLE_REAL))
     {
         // drop flag at stealth in bg
         target->RemoveAurasWithInterruptFlags(SpellAuraInterruptFlags::StealthOrInvis);
@@ -2764,10 +2794,16 @@ void AuraEffect::HandleAuraModSkill(AuraApplication const* aurApp, uint8 mode, b
     uint32 prot = GetMiscValue();
     int32 points = GetAmountAsInt();
 
-    if (prot == SKILL_DEFENSE)
-        return;
-
     target->ModifySkillBonus(prot, (apply ? points : -points), GetAuraType() == SPELL_AURA_MOD_SKILL_TALENT);
+
+    // Classic 1.60: defense skill is back (combat table, crushing blows, 0.04% dodge / parry / block per point), so "+N Defense"
+    // auras (Anticipation, item and set bonuses such as 1324288) raise it like a skill-up does, instead of being dropped
+    if (prot == SKILL_DEFENSE)
+    {
+        target->UpdateDodgePercentage();
+        target->UpdateParryPercentage();
+        target->UpdateBlockPercentage();
+    }
 }
 
 void AuraEffect::HandleAuraAllowTalentSwapping(AuraApplication const* aurApp, uint8 mode, bool apply) const
@@ -4457,6 +4493,20 @@ void AuraEffect::HandleAuraModWeaponCritPercent(AuraApplication const* aurApp, u
         return;
 
     target->UpdateAllWeaponDependentCritAuras();
+}
+
+// Classic 1.60: the combat roll reads the aura total itself (Unit::MeleeSpellMissChance); this keeps the character sheet's hit line on it
+void AuraEffect::HandleModHitChance(AuraApplication const* aurApp, uint8 mode, bool /*apply*/) const
+{
+    if (!(mode & (AURA_EFFECT_HANDLE_CHANGE_AMOUNT_MASK | AURA_EFFECT_HANDLE_STAT)))
+        return;
+
+    // Both: the aura counts for melee and ranged attacks alike (Unit::MeleeSpellMissChance), and the sheet shows each
+    if (Player* player = aurApp->GetTarget()->ToPlayer())
+    {
+        player->UpdateMeleeHitChances();
+        player->UpdateRangedHitChances();
+    }
 }
 
 void AuraEffect::HandleModSpellHitChance(AuraApplication const* aurApp, uint8 mode, bool apply) const

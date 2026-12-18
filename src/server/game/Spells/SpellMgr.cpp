@@ -1501,6 +1501,11 @@ void SpellMgr::LoadSpellGroupStackRules()
                 TC_LOG_ERROR("sql.sql", "SpellId {} listed in `spell_group` with stack rule 3 does not share aura assigned for group {}", spellId, group_id);
         }
 
+        // Classic 1.60 (WoW Forever): the elixir and scroll stat group (sql 2026_11_28_20, wowsims R-0054) counts each stat once,
+        // the strongest, whatever other effects its auras carry
+        if (group_id == 1400920)
+            auraTypes = { SPELL_AURA_MOD_STAT };
+
         mSpellSameEffectStack[SpellGroup(group_id)] = auraTypes;
         ++count;
     }
@@ -3441,9 +3446,11 @@ void SpellMgr::LoadSpellInfoCustomAttributes()
                 spellInfoMutable->AttributesCu |= SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET;
             break;
         case SPELLFAMILY_ROGUE:
-            // Classic 1.60: Backstab (0x4), Garrote (0x100) and Ambush (0x200), every rank and the Forever twins: "Must be behind the target"
-            // / "Must be stealthed and behind the target" (client tooltips), not flagged in the client data either.
-            if (spellInfoMutable->SpellFamilyFlags[0] & 0x304)
+            // Classic 1.60: Backstab (0x4) and Ambush (0x200), every rank and the Forever twins: "Must be behind the target"
+            // / "Must be stealthed and behind the target" (client tooltips), not flagged in the client data either. Garrote (0x100) is
+            // behind-only too, but Dirty Deeds 14082 lifts that, so spell_rog_classic_garrote_positional checks it (with this flag on
+            // Garrote the talent never helped: Discord, oniduka, 11-30).
+            if (spellInfoMutable->SpellFamilyFlags[0] & 0x204)
                 spellInfoMutable->AttributesCu |= SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET;
             break;
         case SPELLFAMILY_GENERIC:
@@ -3879,6 +3886,53 @@ void SpellMgr::LoadClassicCreatureSpellTwins()
     TC_LOG_INFO("server.loading", ">> Loaded {} Forever copies of legacy spells in {} ms", mClassicCreatureSpellTwins.size(), GetMSTimeDiffToNow(oldMSTime));
 }
 
+// WoW Forever: the attack power share of an effect that live deals but the game files do not state (table forever_spell_ap_share,
+// measured from live combat logs). It becomes the effect's BonusCoefficientFromAP, which Unit::SpellDamageBonusDone adds (ranged attack
+// power for a ranged weapon spell, read at each tick for a periodic one). Arcane Shot 15%, Serpent Sting 5% a tick: their hotfix rows
+// say 0, and the shots hit as hard at 1000 attack power as at 100 (Discord, annaklumos, 2026-12-01).
+void SpellMgr::LoadForeverSpellApShares()
+{
+    uint32 oldMSTime = getMSTime();
+
+    //                                               0         1             2
+    QueryResult result = WorldDatabase.Query("SELECT spell_id, effect_index, ap_share FROM forever_spell_ap_share");
+    if (!result)
+    {
+        TC_LOG_INFO("server.loading", ">> Loaded 0 Forever attack power shares. DB table `forever_spell_ap_share` is empty.");
+        return;
+    }
+
+    uint32 count = 0;
+    do
+    {
+        Field* fields = result->Fetch();
+        uint32 const spellId = fields[0].GetUInt32();
+        uint8 const effectIndex = fields[1].GetUInt8();
+        float const share = fields[2].GetFloat();
+
+        auto range = _GetSpellInfo(spellId);
+        if (range.begin() == range.end())
+        {
+            TC_LOG_ERROR("sql.sql", "forever_spell_ap_share: spell {} does not exist", spellId);
+            continue;
+        }
+
+        for (SpellInfo const& constInfo : range)
+        {
+            if (constInfo.GetEffects().size() <= effectIndex)
+            {
+                TC_LOG_ERROR("sql.sql", "forever_spell_ap_share: spell {} has no effect {}", spellId, uint32(effectIndex));
+                continue;
+            }
+
+            const_cast<SpellEffectInfo&>(constInfo.GetEffect(SpellEffIndex(effectIndex))).BonusCoefficientFromAP = share;
+            ++count;
+        }
+    } while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} Forever attack power shares in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
+}
+
 // Classic 1.60: vanilla mana cost of the legacy spells (table classic_spell_cost, VMaNGOS spell_template manaCost / manaCostPercentage)
 void SpellMgr::LoadClassicSpellCosts()
 {
@@ -4067,6 +4121,13 @@ void SpellMgr::LoadClassicVersusBonus()
                 continue;
             }
 
+            // A ProcOnly row names only the enemies: no factor to read
+            if (kind == uint8(ClassicVersusBonus::Kind::ProcOnly))
+            {
+                mClassicVersusBonus[(uint64(spellId) << 8) | kind] = { spellId, 0, 1.0f, groups, types };
+                continue;
+            }
+
             SpellInfo const* source = GetSpellInfo(sourceSpellId, DIFFICULTY_NONE);
             if (!source)
             {
@@ -4149,9 +4210,26 @@ float SpellMgr::GetClassicVersusFactor(uint32 spellId, ClassicVersusBonus::Kind 
     return bonus->Factor;
 }
 
+bool SpellMgr::IsClassicVersusProcExcluded(uint32 spellId, Unit const* enemy) const
+{
+    ClassicVersusBonusEntry const* only = GetClassicVersusBonus(spellId, ClassicVersusBonus::Kind::ProcOnly);
+    if (!only)
+        return false;
+    return !enemy || !ClassicVersusBonus::Matches(only->Groups, only->CreatureTypes, GetClassicVersusGroups(enemy), enemy->GetCreatureTypeMask());
+}
+
 void SpellMgr::LoadSpellInfoCorrections()
 {
     uint32 oldMSTime = getMSTime();
+
+    // Bind (3286), the innkeeper hearthstone bind, also triggers 368736, a later expansion spell that is not in the 1.60.1 client data:
+    // drop only that trigger effect (the bind itself still works) instead of logging an unknown spell on every bind
+    ApplySpellFix({ 3286 }, [](SpellInfo* spellInfo)
+    {
+        for (SpellEffectInfo const& spellEffectInfo : spellInfo->GetEffects())
+            if (spellEffectInfo.IsEffect(SPELL_EFFECT_TRIGGER_SPELL) && spellEffectInfo.TriggerSpell == 368736)
+                const_cast<SpellEffectInfo&>(spellEffectInfo).Effect = SPELL_EFFECT_NONE;
+    });
 
     // Some spells have no amplitude set
     {
@@ -4212,6 +4290,18 @@ void SpellMgr::LoadSpellInfoCorrections()
         spellInfo->AttributesEx |= SPELL_ATTR1_NO_THREAT;
     });
 
+    // Explosive Trap Effect rank 3 (14315): the client gives its blast (effect 0) the target "units around the trap by entry", which no
+    // data narrows; ranks 1 and 2 (13812, 14314) have the enemy area target with the same 10 yd radius. Unnarrowed it hit the hunter, the
+    // party and friendly guards (Discord 12-03, Udes and Zapgun; PC check cs2-1203-0006). A target filter on the entry area left the blast
+    // with no target at all on dev (cs2-1203-0007: only the burn ticked), so the blast takes the enemy area target of the lower ranks.
+    ApplySpellFix({ 14315 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->TargetB = SpellImplicitTargetInfo(TARGET_UNIT_SRC_AREA_ENEMY);
+        });
+    });
+
     // Forever quest Testing the Wells: the Well Testing Kit's dummy (1258773) aims at a "nearby entry" that no data names; it hits the
     // caster, and classic_spell_quest_testing_the_wells gives the sample next to a well
     ApplySpellFix({ 1258773 }, [](SpellInfo* spellInfo)
@@ -4223,11 +4313,32 @@ void SpellMgr::LoadSpellInfoCorrections()
         });
     });
 
+    // Forever quest The Great Cat Spirit (98342): the Great Cat Spirit Statue (673394, type 22) casts Feline Blessing of the Silent
+    // Shadow (1309054) through the player. Its effect 1 dummy aims at a "nearby entry" that no data names, with self range, so it
+    // never found a target and the whole cast failed with "No target" (Discord, Mansen). The dummy does nothing here: it hits the caster
+    ApplySpellFix({ 1309054 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_1, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->TargetA = SpellImplicitTargetInfo(TARGET_UNIT_CASTER);
+            spellEffectInfo->TargetB = SpellImplicitTargetInfo();
+        });
+    });
+
     // Forever Skyborne racial Skysight: its buff (Elemental Blessing 1259688) also raises mounted speed, so it can be cast while
     // mounted (client row through hotfixes 2026_11_09_40)
     ApplySpellFix({ 1259686 }, [](SpellInfo* spellInfo)
     {
         spellInfo->Attributes |= SPELL_ATTR0_ALLOW_WHILE_MOUNTED;
+    });
+
+    // WoW Forever 71139 (2026-11-25): "The Night Watchman's Torch can once again be used while mounted, casting spells, etc." Light the
+    // torch (1309410, item 280612) while mounted, and keep holding it through mounting and casting; entering combat still ends it.
+    // Live's interrupt record (hotfix push 114408) already drops the mount and cast flags; the clear here also covers older data.
+    ApplySpellFix({ 1309410 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->Attributes |= SPELL_ATTR0_ALLOW_WHILE_MOUNTED;
+        spellInfo->AuraInterruptFlags &= ~(SpellAuraInterruptFlags::Mount | SpellAuraInterruptFlags::Action | SpellAuraInterruptFlags::ActionDelayed);
     });
 
     // Forever Skyborne racial buffs Elemental Blessing (Skysight) and Energized (Read Ley Line): next to an Elemental Convergence or a
@@ -4302,6 +4413,17 @@ void SpellMgr::LoadSpellInfoCorrections()
         });
     });
 
+    // Classic 1.60 Prayer of Mending (auras 401877, 1240848, 1240849): the aura's stacks are the jumps left and its amount is the heal of
+    // one jump ("heals them for X ... jumps up to 5 times"). Without this the amount was multiplied by the stacks, and as every jump passes
+    // the amount on, the heal grew 5x, 20x, 60x, 120x over the bounces (GitHub #59: 120k heals in T2)
+    ApplySpellFix({ 401877, 1240848, 1240849 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->EffectAttributes |= SpellEffectAttributes::SuppressPointsStacking;
+        });
+    });
+
     // Classic 1.60 warrior Deep Wounds: the bleed tick (412613) never misses, never crits and ignores armor; WoW Forever: the warrior's
     // damage bonuses (Death Wish, Enrage) do not scale it either (wowsims/forever, MIT, docs/evidence EV-0139)
     ApplySpellFix({ 412613 }, [](SpellInfo* spellInfo)
@@ -4310,6 +4432,40 @@ void SpellMgr::LoadSpellInfoCorrections()
         spellInfo->AttributesEx2 |= SPELL_ATTR2_CANT_CRIT;
         spellInfo->AttributesEx3 |= SPELL_ATTR3_ALWAYS_HIT;
         spellInfo->AttributesCu |= SPELL_ATTR0_CU_IGNORE_ARMOR;
+    });
+
+    // Classic 1.60 (WoW Forever): Ice Lance's damage effect carries no spell power coefficient in the client data, so it gained nothing from
+    // spell power. Measured 0.11 (wowsims/forever, MIT, docs/evidence EV-0171: a level 60 mage's logs of 20-21 Nov, 28 casts at 0 spell
+    // power and 255 geared casts at 228.5 read 0.108 to 0.115). Ranks 1 to 6; no vanilla row exists for this Forever spell. Credit:
+    // Everlake (buildthehomelab, GPL-3) found it first.
+    ApplySpellFix({ 400640, 1240044, 1240045, 1240046, 1240047, 1312002 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->BonusCoefficient = 0.11f;
+        });
+    });
+
+    // Classic 1.60 Eskhandar's Rake (proc of Eskhandar's claws): "causes them to bleed", but the client gives it the snare mechanic
+    // alone, so its bleed was reduced by armor. Bleeds of item effects ignore armor (Blizzard, hotfix of 1 December 2026; Everlake 7d3546eb)
+    ApplySpellFix({ 22639 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->AttributesCu |= SPELL_ATTR0_CU_IGNORE_ARMOR;
+    });
+
+    // Classic 1.60 Demoralizing Roar (every rank): taps its targets to the druid when cast (Blizzard, hotfix of 1 December 2026)
+    ApplySpellFix({ 99, 1735, 9490, 9747, 9898 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->AttributesEx6 |= SPELL_ATTR6_TAPS_IMMEDIATELY;
+    });
+
+    // Classic 1.60 Hunter's Mark (every rank and the Forever copy 1213268): one per hunter, marking a new target takes it off the old
+    // one (vanilla: VMaNGOS IsSingleTargetSpell, hunter family flag 0x400). The client data has no single target attribute for it,
+    // so a hunter could mark every mob in a pull (Discord RU, 2026-11-23).
+    ApplySpellFix({ 1130, 14323, 14324, 14325, 1213268 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->AttributesEx5 |= SPELL_ATTR5_LIMIT_N;
+        spellInfo->MaxAffectedTargets = 1;
     });
 
     // specific code for cases with no trigger spell provided in field
@@ -5552,6 +5708,15 @@ void SpellMgr::LoadSpellInfoCorrections()
 
     // Spore - Spore Visual
     ApplySpellFix({ 42525 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->AttributesEx3 |= SPELL_ATTR3_ALLOW_AURA_WHILE_DEAD;
+        spellInfo->AttributesEx2 |= SPELL_ATTR2_ALLOW_DEAD_TARGET;
+    });
+
+    // Permanent Feign Death (Sneed's Shredder, The Deadmines). Live (Karrz's sniff of 2 Dec 2026 15:07): the Shredder dies, its auras are
+    // cleared, then it casts this on itself and the aura is applied to the dead Shredder (SMSG_AURA_UPDATE before the cast). The client row
+    // has neither the dead-target nor the aura-while-dead attribute, so the aura was refused on the corpse.
+    ApplySpellFix({ 460742 }, [](SpellInfo* spellInfo)
     {
         spellInfo->AttributesEx3 |= SPELL_ATTR3_ALLOW_AURA_WHILE_DEAD;
         spellInfo->AttributesEx2 |= SPELL_ATTR2_ALLOW_DEAD_TARGET;

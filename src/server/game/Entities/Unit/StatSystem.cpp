@@ -157,6 +157,10 @@ bool Player::UpdateStats(Stats stat)
     UpdateArmor();
     UpdateSpellDamageAndHealingBonus();
     UpdatePowerRegen(POWER_MANA);
+
+    // WoW Forever: owner stats feed the pet's hidden scaling aura (agility drives crit/dodge here too)
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
     return true;
 }
 
@@ -213,6 +217,10 @@ void Player::UpdateSpellDamageAndHealingBonus()
         UpdateAttackPowerAndDamage(true);
     }
 
+    // WoW Forever: demon pets scale off the warlock's spell damage
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
+
     inSpellDamageUpdate = false;
 }
 
@@ -266,7 +274,10 @@ void Player::UpdateResistances(uint32 school)
 
         Pet* pet = GetPet();
         if (pet)
+        {
             pet->UpdateResistances(school);
+            pet->RecalculateOwnerScalingAuras();
+        }
     }
     else
         UpdateArmor();
@@ -325,17 +336,21 @@ void Player::UpdateArmor()
 
     Pet* pet = GetPet();
     if (pet)
+    {
         pet->UpdateArmor();
+        pet->RecalculateOwnerScalingAuras();
+    }
 
     UpdateAttackPowerAndDamage();                           // armor dependent auras update for SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR
 }
 
 float Player::GetHealthBonusFromStamina() const
 {
-    // Classic 1.60 (vanilla): the first 20 points of stamina give 1 health each, every further point 10
+    // Classic 1.60 (vanilla): the first 20 points of stamina give 1 health each, every further point 10; 15 since Blizzard's hotfix of
+    // 1 December 2026 ("Stamina now provides 15 health per point (was 10 health per point) of Stamina above 20 points of Stamina")
     float stamina = GetStat(STAT_STAMINA);
     float baseStamina = std::min(20.0f, stamina);
-    return baseStamina + std::max(0.0f, stamina - baseStamina) * 10.0f;
+    return baseStamina + std::max(0.0f, stamina - baseStamina) * 15.0f;
 }
 
 Stats Player::GetPrimaryStat() const
@@ -446,11 +461,10 @@ float Player::OCTRegenMPPerSpirit() const
 }
 
 // Classic 1.60 (vanilla, VMaNGOS / TrinityCoreClassic): health per 2 second tick from spirit, out of combat
-float Player::OCTRegenHPPerSpirit() const
+static float ClassicOCTRegenHPFromSpirit(uint8 playerClass, float spirit)
 {
-    float spirit = GetStat(STAT_SPIRIT);
     float regen;
-    switch (GetClass())
+    switch (playerClass)
     {
         case CLASS_DRUID:
         case CLASS_MAGE:    regen = spirit * 0.11f + 1.0f; break;
@@ -464,6 +478,20 @@ float Player::OCTRegenHPPerSpirit() const
         default:            regen = 0.0f; break;
     }
     return std::max(0.0f, regen);
+}
+
+float Player::OCTRegenHPPerSpirit() const
+{
+    float regen = ClassicOCTRegenHPFromSpirit(GetClass(), GetStat(STAT_SPIRIT));
+    // The class formulas fit the vanilla races, and the Dwarf (-1 Spirit) is the lowest of them. High Order Skyborne (race 95,
+    // -3 Spirit) falls under every fit: a low level warrior got 0 to 0.08 health a tick. Floor: never less than a Dwarf of the
+    // same class and level gets from base Spirit. A class no Dwarf can play has no floor (stats stay 0).
+    // Idea from Everlake core 015b97a (GPL-3.0).
+    PlayerLevelInfo dwarfInfo;
+    sObjectMgr->GetPlayerLevelInfo(RACE_DWARF, GetClass(), GetLevel(), &dwarfInfo);
+    if (dwarfInfo.stats[STAT_SPIRIT] > 0)
+        regen = std::max(regen, ClassicOCTRegenHPFromSpirit(GetClass(), float(dwarfInfo.stats[STAT_SPIRIT])));
+    return regen;
 }
 
 void Player::UpdateAttackPowerAndDamage(bool ranged)
@@ -507,8 +535,10 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
         {
             switch (GetClass())
             {
+                // Live Forever (hunter create blocks, levels 34-47, no buffs): ranged attack power is exactly 2 per level plus 2 per
+                // Agility minus 20 (level 40 with 221 Agility: 502); 1 per Agility minus 10 gave 291
                 case CLASS_HUNTER:
-                    val2 = level * 2.0f + agility - 10.0f;
+                    val2 = level * 2.0f + agility * 2.0f - 20.0f;
                     break;
                 case CLASS_ROGUE:
                 case CLASS_WARRIOR:
@@ -591,6 +621,10 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
         if (guardian && guardian->IsSpiritWolf()) // At melee attack power change for Shaman feral spirit
             guardian->UpdateAttackPowerAndDamage();
     }
+
+    // WoW Forever: the pet scaling aura reads max(melee, ranged) AP, so either branch moving matters
+    if (pet)
+        pet->RecalculateOwnerScalingAuras();
 }
 
 void Player::CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bool addTotalPct, float& minDamage, float& maxDamage) const
@@ -724,6 +758,10 @@ void Player::UpdateCritPercentage(WeaponAttackType attType)
                 applyCritLimit(GetBaseModValue(CRIT_PERCENTAGE, FLAT_MOD) + GetBaseModValue(CRIT_PERCENTAGE, PCT_MOD) + GetRatingBonusValue(CR_CRIT_MELEE)));
             break;
     }
+
+    // WoW Forever: pets inherit the higher melee/ranged crit
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
 }
 
 void Player::UpdateAllCritPercentages()
@@ -896,6 +934,10 @@ void Player::UpdateDodgePercentage()
 {
     float diminishing = 0.0f, nondiminishing = 0.0f;
     GetDodgeFromAgility(diminishing, nondiminishing);
+    // The Agility tooltip's dodge: live sends the dodge from Agility as a fraction (a level 60 rogue with 209 Agility: 0.1442, the
+    // 14.42% our rate gives; hunters 0.10-0.15, sniffs 2026-12-01 to 12-11). Never set before, so the tooltip said +0% (GitHub #60).
+    SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::DodgePercentageFromAttribute),
+        nondiminishing / 100.0f);
     // Classic 1.60 (vanilla, VMaNGOS): base dodge of the class
     nondiminishing += GetClassicBaseCritAndDodge();
     // Classic 1.60: 0.04% per point of defense skill above / below the level maximum
@@ -912,6 +954,10 @@ void Player::UpdateDodgePercentage()
          value = value > sWorld->getFloatConfig(CONFIG_STATS_LIMITS_DODGE) ? sWorld->getFloatConfig(CONFIG_STATS_LIMITS_DODGE) : value;
 
     SetUpdateFieldStatValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::DodgePercentage), value);
+
+    // WoW Forever: the hunter scaling aura carries a dodge slot
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
 }
 
 void Player::UpdateSpellCritChance()
@@ -927,6 +973,10 @@ void Player::UpdateSpellCritChance()
 
     // Store crit value
     SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::SpellCritPercentage), crit);
+
+    // WoW Forever: the warlock scaling aura carries a spell crit slot
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
 }
 
 void Player::UpdateCorruption()
@@ -961,20 +1011,41 @@ void Player::UpdateArmorPenetration(int32 amount)
 
 // Classic 1.60 (vanilla): players have no innate hit bonus (retail gives 7.5% melee / ranged and 15% spell hit), hit comes from
 // +hit auras and gear only
+// Classic 1.60: the +hit auras (SPELL_AURA_MOD_HIT_CHANCE: Precision, Surefooted, gear) count in Unit::MeleeSpellMissChance, not here.
+// The character sheet reads UiHitModifier (GetHitModifier), UiRangedHitModifier (GetRangedHitModifier) and UiSpellHitModifier, which
+// nothing set: it showed no hit with Precision and Surefooted (player reports). The sheet shows GetCombatRatingBonus(CR_HIT_*), which
+// the client works out from CombatRatings itself, plus these modifiers, so they carry the +hit auras only, never the rating: live
+// sends a level 60 rogue with 17 hit rating (CombatRatings 5-7) and Precision modifiers 3, 3, 0, 3 (sniffs 2026-12-02 to 12-11), and
+// with the rating in them too the sheet showed gear hit twice (GitHub #60: Beastslayer's Trident 1.6% shown as 3.2%).
 void Player::UpdateMeleeHitChances()
 {
     m_modMeleeHitChance = GetRatingBonusValue(CR_HIT_MELEE);
+    SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::UiHitModifier),
+        GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE));
+
+    // WoW Forever: pets inherit owner hit through the scaling aura
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
 }
 
 void Player::UpdateRangedHitChances()
 {
     m_modRangedHitChance = GetRatingBonusValue(CR_HIT_RANGED);
+    SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::UiRangedHitModifier),
+        GetTotalAuraModifier(SPELL_AURA_MOD_HIT_CHANCE));
+
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
 }
 
 void Player::UpdateSpellHitChances()
 {
-    m_modSpellHitChance = GetTotalAuraModifier(SPELL_AURA_MOD_SPELL_HIT_CHANCE);
-    m_modSpellHitChance += GetRatingBonusValue(CR_HIT_SPELL);
+    float spellHitFromAuras = GetTotalAuraModifier(SPELL_AURA_MOD_SPELL_HIT_CHANCE);
+    m_modSpellHitChance = spellHitFromAuras + GetRatingBonusValue(CR_HIT_SPELL);
+    SetUpdateFieldValue(m_values.ModifyValue(&Player::m_activePlayerData).ModifyValue(&UF::ActivePlayerData::UiSpellHitModifier), spellHitFromAuras);
+
+    if (Pet* pet = GetPet())
+        pet->RecalculateOwnerScalingAuras();
 }
 
 void Player::UpdateExpertise(WeaponAttackType attack)
@@ -1102,6 +1173,11 @@ void Player::UpdatePowerRegen(Powers power)
     float const regenPercentAuras = GetTotalAuraMultiplierByMiscValue(SPELL_AURA_MOD_POWER_REGEN_PERCENT, AsUnderlyingType(power));
     pct_modifier                *= regenPercentAuras;
     flat_modifier               += GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_POWER_REGEN, AsUnderlyingType(power)) / 5.f;
+    // Classic 1.60: the item stat "Restores X mana per 5 sec." (ITEM_MOD_MANA_REGENERATION, gathered by ApplyManaRegenBonus) was
+    // collected but never used, so every item whose MP5 is a stat (Worgenbane Talisman, Gizlock's Hypertech Buckler, Rosewine Circle,
+    // Band of Rumination, ...) gave no mana (Discord, dumpins 12-01). Like the MP5 auras it ticks while casting too.
+    if (power == POWER_MANA)
+        flat_modifier           += float(m_baseManaRegen) / 5.f;
     // Classic 1.60 (WoW Forever): Innervate's +400% (SPELL_AURA_MOD_POWER_REGEN_PERCENT) multiplies MP5 as well as the Spirit regen: the
     // regen under it reads 5 x (Spirit regen + MP5) on 31 of 31 ledger lines, 10 of 10 with MP5 up. Periodic energize auras (Blessing of
     // Wisdom, Mana Spring) are not regen and tick the same under it (wowsims/forever, MIT, docs/evidence EV-0114).
@@ -1120,6 +1196,11 @@ void Player::UpdatePowerRegen(Powers power)
 
     SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::PowerRegenFlatModifier, powerIndex), result_regen);
     SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::PowerRegenInterruptedFlatModifier, powerIndex), result_regen_interrupted);
+
+    // WoW Forever: the warlock scaling aura carries a mana regen slot
+    if (power == POWER_MANA)
+        if (Pet* pet = GetPet())
+            pet->RecalculateOwnerScalingAuras();
 }
 
 float Player::GetPowerRegen(Powers power) const
@@ -1425,6 +1506,7 @@ void Creature::CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, 
 #define ENTRY_IMP               416
 #define ENTRY_VOIDWALKER        1860
 #define ENTRY_SUCCUBUS          1863
+#define ENTRY_INCUBUS           185317  // WoW Forever: Summon Incubus 713, the Sayaad as the Succubus
 #define ENTRY_FELHUNTER         417
 #define ENTRY_FELGUARD          17252
 #define ENTRY_WATER_ELEMENTAL   510
@@ -1498,13 +1580,23 @@ void Guardian::UpdateResistances(uint32 school)
 {
     if (school > SPELL_SCHOOL_NORMAL)
     {
-        float baseValue = GetFlatModifierValue(UnitMods(UNIT_MOD_RESISTANCE_START + school), BASE_VALUE);
-        float bonusValue = GetTotalAuraModValue(UnitMods(UNIT_MOD_RESISTANCE_START + school)) - baseValue;
+        UnitMods unitMod = UnitMods(UNIT_MOD_RESISTANCE_START + school);
+
+        // Same math as Unit::UpdateResistances: the full total must land in the main resistance field - it is what
+        // combat reads and what the character sheet displays. Writing only BASE_VALUE there shunted every flat/pct
+        // contribution (trained resistance ranks, owner-scaling pass-through) into the unread bonus field.
+        float value = GetFlatModifierValue(unitMod, BASE_VALUE);
+        value *= GetPctModifierValue(unitMod, BASE_PCT);
+
+        float baseValue = value;
+
+        value += GetFlatModifierValue(unitMod, TOTAL_VALUE);
+        value *= GetPctModifierValue(unitMod, TOTAL_PCT);
 
         // Classic 1.60 (vanilla): pets do not inherit their owner's resistances
 
-        SetResistance(SpellSchools(school), int32(baseValue));
-        SetBonusResistanceMod(SpellSchools(school), int32(bonusValue));
+        SetResistance(SpellSchools(school), int32(value));
+        SetBonusResistanceMod(SpellSchools(school), int32(value - baseValue));
     }
     else
         UpdateArmor();
@@ -1512,20 +1604,27 @@ void Guardian::UpdateResistances(uint32 school)
 
 void Guardian::UpdateArmor()
 {
-    float baseValue = 0.0f;
-    float value = 0.0f;
-    float bonus_armor = 0.0f;
     UnitMods unitMod = UNIT_MOD_ARMOR;
 
-    // Classic 1.60 (vanilla): pets do not inherit their owner's armor
-
-    value  = GetFlatModifierValue(unitMod, BASE_VALUE);
-    baseValue = value;
+    // Same math as Player::UpdateArmor and Creature::UpdateArmor: the full total must land in the main armor field - it is
+    // what GetArmor() (combat damage reduction) reads and what the character sheet displays. Writing only BASE_VALUE there
+    // shunted every TOTAL_VALUE contribution (trained Natural Armor ranks, owner-scaling pass-through) into the unread
+    // bonus field.
+    float value = GetFlatModifierValue(unitMod, BASE_VALUE);
     value *= GetPctModifierValue(unitMod, BASE_PCT);
-    value += GetFlatModifierValue(unitMod, TOTAL_VALUE) + bonus_armor;
+
+    float baseValue = value;
+
+    value += GetFlatModifierValue(unitMod, TOTAL_VALUE);
     value *= GetPctModifierValue(unitMod, TOTAL_PCT);
 
-    SetArmor(int32(baseValue), int32(value - baseValue));
+    // Classic 1.60 (vanilla): pets do not inherit their owner's armor. WoW Forever's Summon Hawk takes 30% of its hunter's (wowsims/forever,
+    // MIT, docs/evidence EV-0074).
+    if (IsHunterHawk())
+        if (Unit const* owner = GetOwner())
+            value += owner->GetArmor() * 0.3f;
+
+    SetArmor(int32(value), int32(value - baseValue));
 }
 
 void Guardian::UpdateMaxHealth()
@@ -1538,7 +1637,8 @@ void Guardian::UpdateMaxHealth()
     {
         case ENTRY_IMP:         multiplicator = 8.4f;   break;
         case ENTRY_VOIDWALKER:  multiplicator = 11.0f;  break;
-        case ENTRY_SUCCUBUS:    multiplicator = 9.1f;   break;
+        case ENTRY_SUCCUBUS:
+        case ENTRY_INCUBUS:     multiplicator = 9.1f;   break;
         case ENTRY_FELHUNTER:   multiplicator = 9.5f;   break;
         case ENTRY_FELGUARD:    multiplicator = 11.0f;  break;
         case ENTRY_BLOODWORM:   multiplicator = 1.0f;   break;
@@ -1579,6 +1679,8 @@ void Guardian::UpdateAttackPowerAndDamage(bool ranged)
 
     if (GetEntry() == ENTRY_IMP)                                   // imp's attack power
         val = GetStat(STAT_STRENGTH) - 10.0f;
+    else if (IsHunterHawk())                                       // Classic 1.60: the hawk has no attack power of its own
+        val = 0.0f;
     else
         val = 2 * GetStat(STAT_STRENGTH) - 20.0f;
 
@@ -1587,6 +1689,15 @@ void Guardian::UpdateAttackPowerAndDamage(bool ranged)
     {
         if (IsHunterPet())                      // Classic 1.60 (vanilla): hunter pets get nothing from their owner's attack power
         {
+        }
+        // Classic 1.60 (WoW Forever) Summon Hawk: 80% of the hunter's attack power as the combat log shows it, the ranged attack power plus
+        // 14 a point of the main hand's damage per second (7 with no main hand) (wowsims/forever, MIT, docs/evidence EV-0073)
+        else if (IsHunterHawk())
+        {
+            float weaponPart = 7.0f;
+            if (Item const* mainHand = owner->GetWeaponForAttack(BASE_ATTACK, true))
+                weaponPart = 14.0f * mainHand->GetTemplate()->GetDPS(mainHand->GetItemLevel(owner));
+            bonusAP = (owner->GetTotalAttackPowerValue(RANGED_ATTACK) + weaponPart) * 0.8f;
         }
         else if (IsPetGhoul()) //ghouls benefit from deathknight's attack power (may be summon pet or not)
         {
@@ -1661,8 +1772,13 @@ void Guardian::UpdateDamagePhysical(WeaponAttackType attType)
         if (ClassicPetAttackSpeed::Step const* step = ClassicPetAttackSpeed::ForWildAttackTime(GetCreatureTemplate()->BaseAttackTime))
             att_speed = ClassicPetAttackSpeed::SwingMs(step->pct) / 1000.0f;
 
-    // Classic 1.60: vanilla 14 attack power per 1 damage per second
-    float base_value  = GetFlatModifierValue(unitMod, BASE_VALUE) + GetTotalAttackPowerValue(attType, false) / 14.0f * att_speed + bonusDamage;
+    // Classic 1.60: vanilla 14 attack power per 1 damage per second. WoW Forever's Summon Hawk takes 112 attack power a point of damage per
+    // second over a fixed 2.5 sec, whatever its haste: 60 until Blizzard's hotfix of 4 December 2026 cut it on the server (wowsims/forever,
+    // MIT, docs/evidence EV-0073, 1,421 hits after the hotfix), read with Unleashed Fury 5/5 and Focused Fire 2/2 in the hit (taken out here).
+    float const apPerDps = IsHunterHawk() ? 112.0f * HUNTER_HAWK_LOG_TALENT_MULTIPLIER : 14.0f;
+    if (IsHunterHawk())
+        att_speed = 2.5f;
+    float base_value  = GetFlatModifierValue(unitMod, BASE_VALUE) + GetTotalAttackPowerValue(attType, false) / apPerDps * att_speed + bonusDamage;
     float base_pct    = GetPctModifierValue(unitMod, BASE_PCT);
     float total_value = GetFlatModifierValue(unitMod, TOTAL_VALUE);
     float total_pct   = GetPctModifierValue(unitMod, TOTAL_PCT);
@@ -1679,7 +1795,6 @@ void Guardian::UpdateDamagePhysical(WeaponAttackType attType)
 
 void Guardian::SetBonusDamage(int32 damage)
 {
+    // Classic 1.60 has no PetSpellPower field (its bit is the owner's ranged hit, UF::ActivePlayerData::UiRangedHitModifier)
     m_bonusSpellDamage = damage;
-    if (Player* playerOwner = GetOwner()->ToPlayer())
-        playerOwner->SetPetSpellPower(damage);
 }

@@ -23,18 +23,22 @@
 #include "CellImpl.h"
 #include "Containers.h"
 #include "Creature.h"
+#include "CreatureAI.h"
 #include "DB2Stores.h"
 #include "Formulas.h"
 #include "GridNotifiersImpl.h"
+#include "Group.h"
 #include "Item.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Log.h"
+#include "MotionMaster.h"
 #include "Pet.h"
 #include "Player.h"
 #include "Random.h"
 #include "Spell.h"
 #include "StringFormat.h"
+#include "TemporarySummon.h"
 #include "World.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
@@ -72,7 +76,6 @@ enum ClassicWarriorRogueHunterTalents
     SPELL_ROGUE_SEAL_FATE_COMBO_POINT           = 14189,
     SPELL_ROGUE_CUTTHROAT_BUFF                  = 462707,
     SPELL_ROGUE_REMORSELESS                     = 14143,    // +crit on the next Sinister Strike, Backstab, Ambush, Mutilate or Ghostly Strike, 1 charge
-    SPELL_ROGUE_QUIETUS                         = 1310728,
     SPELL_ROGUE_SHIV                            = 424799,
     SPELL_ROGUE_SHIV_STRIKE                     = 424800,
     SPELL_ROGUE_POISONED_KNIFE                  = 425012,
@@ -95,6 +98,8 @@ enum ClassicWarriorRogueHunterTalents
     SPELL_HUNTER_EXPOSE_PREY_STATE              = 1310726,  // gives the defensive aura state (SpellInfo::_LoadAuraState): Mongoose Bite
     SPELL_HUNTER_IMPROVED_MEND_PET              = 19572,    // effect 0: cleanse chance per heal (dummy)
     SPELL_HUNTER_IMPROVED_MEND_PET_DISPEL       = 24406,    // dispel 1 Curse, Disease, Magic or Poison on the pet
+    SPELL_HUNTER_SUMMON_HAWK_ASSAULT            = 1293248,  // summons Hawk 264850 (SummonProperties 6837) for 18 s at the dive's target
+    SPELL_HUNTER_SUMMON_HAWK_ASSAULT_2          = 1312637,  // the same hawk in the second slot (SummonProperties 6838, totem slot 3)
 };
 
 // The client data of the talent spells these scripts read, once per spell at script validation: name, then per effect the effect,
@@ -370,10 +375,16 @@ class classic_spell_warr_flurry : public AuraScript
 // 12966 - Flurry (the buff): which swings spend a charge beyond its client proc flags. Windfury Totem's strike spends none,
 // and a crit always leaves 3 charges: the talent 12319 recasts the buff on the same event, and the charge drop ran after that recast in
 // part of the cases (wowsims/forever, MIT, docs/evidence EV-0140: 60 of 60 crits end at 3; EV-0138).
+// WoW Forever live push 114097 put melee abilities in the buff's proc types (ProcTypeMask 4 -> 20, hotfix records in
+// 2026_11_24_52_hotfixes): a Heroic Strike or Cleave spends one charge, landed or not (EV-0138: 36 of 36 casts spent one). Other
+// abilities spend none here, as with Unbridled Wrath on the same push (EV-0148: Shield Slam, Revenge, Thunder Clap never roll it).
 class classic_spell_warr_flurry_buff : public AuraScript
 {
     bool CheckProc(ProcEventInfo& eventInfo)
     {
+        if (SpellInfo const* spellInfo = eventInfo.GetSpellInfo(); spellInfo && !spellInfo->IsNextMeleeSwingSpell())
+            return false;
+
         Unit* warrior = GetTarget();
         switch (warrior->GetLastExtraAttackSpell())
         {
@@ -395,6 +406,12 @@ class classic_spell_warr_flurry_buff : public AuraScript
 
 // 12322 - Unbridled Wrath (talent): "Gives you a $m1% chance to generate an additional Rage point when you deal melee damage with a weapon."
 // The client talent triggers 12964 (one rage) with the spell's own 100% proc chance; the rank (aura amount) is the chance.
+// WoW Forever: only white swings (Windfury Totem's strike is an extra white swing here), Heroic Strike and each target a Cleave lands on
+// roll it (hotfix of 16 Nov: "now activates from Cleave and Heroic Strike"; wowsims/forever, MIT, docs/evidence EV-0148: white swings
+// 1,241 of 2,109, Heroic Strike 248 of 402, Windfury Totem 16 of 27, Cleave 0.60 a target; Shield Slam 0 of 977, Revenge 0 of 601,
+// Thunder Clap 0 of 2,238, Retaliation, Victory Rush and Shield Bash none). The 70959 client data let only white swings through
+// (ProcTypeMask 4); live push 114097 adds melee abilities (20, hotfix records in 2026_11_24_52_hotfixes), and this check keeps the two
+// on-next-swing ones. Credit: Everlake (buildthehomelab, GPL-3) found it first.
 class classic_spell_warr_unbridled_wrath : public AuraScript
 {
     bool Validate(SpellInfo const* spellInfo) override
@@ -404,8 +421,12 @@ class classic_spell_warr_unbridled_wrath : public AuraScript
         return true;
     }
 
-    bool CheckProc(ProcEventInfo& /*eventInfo*/)
+    bool CheckProc(ProcEventInfo& eventInfo)
     {
+        // a white swing has no spell; Heroic Strike and Cleave are the warrior's on-next-swing abilities
+        if (SpellInfo const* spellInfo = eventInfo.GetSpellInfo(); spellInfo && !spellInfo->IsNextMeleeSwingSpell())
+            return false;
+
         AuraEffect const* talent = GetEffect(EFFECT_0);
         return talent && roll_chance(talent->GetAmountAsInt());
     }
@@ -951,6 +972,9 @@ class classic_spell_warr_execute : public SpellScript
 
     // VMaNGOS (scripts/spells/spell_warrior.cpp, WarriorExecuteDummyScript): the damage spell is cast from OnCast, not from the effect, with
     // the base points plus the rage still held times the per-rage factor, and the rage is gone afterwards.
+    // WoW Forever: an Execute that misses, is dodged or parried costs its base rage alone and the extra rage stays (MythicSim
+    // docs/mechanics.md, MIT: 36 of 36 avoided Executes from 14 warriors in Forever combat logs). The extra rage stays the warrior's
+    // until the damage spell lands: classic_spell_warr_execute_damage takes it then. Credit: Everlake (buildthehomelab, GPL-3) found it.
     void HandleCast()
     {
         Unit* warrior = GetCaster();
@@ -964,15 +988,19 @@ class classic_spell_warr_execute : public SpellScript
         // The cost is taken before the cast: what is left of the rage, plus whatever the cast took beyond the 15 rage
         // (a cost row that drains everything), is what Execute turns into damage.
         int32 spent = GetSpell()->GetPowerTypeCostAmount(POWER_RAGE).value_or(0);
-        int32 extraRage = std::max(0, spent - EXECUTE_RAGE_COST) + int32(warrior->GetPower(POWER_RAGE));
+        int32 const takenBeyondCost = std::max(0, spent - EXECUTE_RAGE_COST);
+        int32 extraRage = takenBeyondCost + int32(warrior->GetPower(POWER_RAGE));
         int32 damage = GetSpellInfo()->GetEffect(EFFECT_0).CalcValue(warrior) + (extraRage / 10) * GetDamagePerRage(GetSpellInfo()->Id);
+
+        // an avoided Execute keeps the extra rage, so what a draining cost row took beyond the base cost goes back before the damage roll
+        if (takenBeyondCost > 0)
+            warrior->SetPower(POWER_RAGE, warrior->GetPower(POWER_RAGE) + takenBeyondCost);
 
         SpellCastResult result = warrior->CastSpell(target, SPELL_WARRIOR_EXECUTE_DAMAGE, CastSpellExtraArgs(TRIGGERED_FULL_MASK)
             .SetTriggeringSpell(GetSpell())
             .AddSpellBP0(damage));
         TC_LOG_ERROR("scripts.classic", "Execute {}: damage spell {} on {} for {} (extra rage {}) -> cast result {}",
             GetSpellInfo()->Id, SPELL_WARRIOR_EXECUTE_DAMAGE, target->GetGUID().ToString(), damage, extraRage, uint32(result));
-        warrior->SetPower(POWER_RAGE, 0);
     }
 
     void Register() override
@@ -998,6 +1026,21 @@ class classic_spell_warr_overpower_probe : public SpellScript
     void Register() override
     {
         OnCheckCast += SpellCheckCastFn(classic_spell_warr_overpower_probe::CheckCastProbe);
+    }
+};
+
+// 20647 - Execute (the damage spell): a hit that lands, a partial block included, takes the warrior's extra rage, which
+// classic_spell_warr_execute already turned into damage; a miss, dodge or parry runs no effect and leaves it.
+class classic_spell_warr_execute_damage : public SpellScript
+{
+    void HandleLanded(SpellEffIndex /*effIndex*/)
+    {
+        GetCaster()->SetPower(POWER_RAGE, 0);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(classic_spell_warr_execute_damage::HandleLanded, EFFECT_0, SPELL_EFFECT_ANY);
     }
 };
 
@@ -1299,11 +1342,18 @@ class classic_spell_rog_mutilate_strike : public SpellScript
 
 // 14278 - Ghostly Strike (70532): "A strike that deals $s1% ($m4% if a Dagger is equipped in your Main Hand) weapon damage". Effect 0 is the
 // weapon damage percent and effect 3 the dagger percent as a dummy, so a dagger got the lower one.
-class classic_spell_rog_ghostly_strike : public SpellScript
+// 16511 - Hemorrhage (Forever talent): "deals $s4% weapon damage ($s5% if a Dagger is equipped)" in the same way: effect 3 is the weapon
+// damage percent, effect 4 the dagger percent as a dummy nothing read, so a dagger also got the lower one (145% instead of 100% in 71139).
+class classic_spell_rog_dagger_weapon_percent : public SpellScript
 {
+public:
+    classic_spell_rog_dagger_weapon_percent(SpellEffIndex weaponEffect, SpellEffIndex daggerEffect)
+        : _weaponEffect(weaponEffect), _daggerEffect(daggerEffect) { }
+
+private:
     bool Validate(SpellInfo const* spellInfo) override
     {
-        return ValidateSpellEffect({ { spellInfo->Id, EFFECT_3 } });
+        return ValidateSpellEffect({ { spellInfo->Id, _weaponEffect }, { spellInfo->Id, _daggerEffect } });
     }
 
     void CalculateDamage(SpellEffectInfo const& /*spellEffectInfo*/, Unit* /*victim*/, int32& /*damage*/, int32& /*flatMod*/, float& pctMod) const
@@ -1316,16 +1366,19 @@ class classic_spell_rog_ghostly_strike : public SpellScript
         if (!mainHand || mainHand->GetTemplate()->GetSubClass() != ITEM_SUBCLASS_WEAPON_DAGGER)
             return;
 
-        float const normal = GetSpellInfo()->GetEffect(EFFECT_0).CalcValue(rogue);
-        float const dagger = GetSpellInfo()->GetEffect(EFFECT_3).CalcValue(rogue);
+        float const normal = GetSpellInfo()->GetEffect(_weaponEffect).CalcValue(rogue);
+        float const dagger = GetSpellInfo()->GetEffect(_daggerEffect).CalcValue(rogue);
         if (normal > 0.0f)
             pctMod *= dagger / normal;
     }
 
     void Register() override
     {
-        CalcDamage += SpellCalcDamageFn(classic_spell_rog_ghostly_strike::CalculateDamage);
+        CalcDamage += SpellCalcDamageFn(classic_spell_rog_dagger_weapon_percent::CalculateDamage);
     }
+
+    SpellEffIndex _weaponEffect;
+    SpellEffIndex _daggerEffect;
 };
 
 // 438040 - Redirect (rogue ability): "Removes all your existing combo points from your target and stores them for up to 15 sec. These
@@ -1846,6 +1899,27 @@ class classic_spell_hun_mend_pet : public AuraScript
     }
 };
 
+// Hawk 264850 (Summon Hawk). Sends every hawk of this hunter that has no living enemy at the target. A hawk on a living enemy keeps
+// it: live (row 497, Karrz's capture 11-30, Arathi) a hawk stayed on its mob while its hunter called the next hawk on another one.
+// "In combat" is not the test: the hawk of a hunter who is already shooting starts in combat with no enemy of its own (row 468).
+static constexpr uint32 NPC_HUNTER_SUMMONED_HAWK = 264850;
+
+static void SendIdleHawksAt(Unit* hunter, Unit* target)
+{
+    std::list<Creature*> hawks;
+    hunter->GetCreatureListWithEntryInGrid(hawks, NPC_HUNTER_SUMMONED_HAWK, 60.0f);
+    for (Creature* hawk : hawks)
+    {
+        TempSummon* summon = hawk->ToTempSummon();
+        if (!summon || summon->GetSummonerGUID() != hunter->GetGUID() || !hawk->IsAIEnabled())
+            continue;
+        if (Unit* victim = hawk->GetVictim(); victim && victim->IsAlive())
+            continue;
+
+        hawk->AI()->AttackStart(target);
+    }
+}
+
 // 1293525, 1293526, 1293527, talent 1293241 - Summon Hawk (70532): "Command a hawk to dive-bomb your targeted enemy, dealing
 // ${$s1+($rap*($s4/100))} Physical damage". Effect 0 is the flat damage and effect 3 the percent of ranged attack power as a dummy that
 // nothing read, so the dive did only the flat damage.
@@ -1866,9 +1940,220 @@ class classic_spell_hun_summon_hawk : public SpellScript
         flatMod += int32(hunter->GetTotalAttackPowerValue(RANGED_ATTACK) * percent / 100.0f);
     }
 
+    // Live: an idle hawk joins the hunter's new target the moment the Call goes off, a second before the new hawk lands.
+    void HandleCast()
+    {
+        Unit* hunter = GetCaster();
+        Unit* target = GetExplTargetUnit();
+        if (hunter && target && target->IsAlive())
+            SendIdleHawksAt(hunter, target);
+    }
+
     void Register() override
     {
         CalcDamage += SpellCalcDamageFn(classic_spell_hun_summon_hawk::CalculateDamage);
+        AfterCast += SpellCastFn(classic_spell_hun_summon_hawk::HandleCast);
+    }
+};
+
+// 1312639 - Summon Hawk, the missile every Summon Hawk rank fires (effect 1, TRIGGER_MISSILE): "dealing ... damage and continuing its
+// assault for $1293248d". Its only effect is a dummy the client leaves to the server, so the dive hit once and no hawk ever appeared.
+// The dummy calls the hawk: 1293248 summons Hawk 264850 beside the struck enemy for 18 s.
+// "Only $s3 hawks can be active at once" (2): the hawk has two summon spells, 1293248 (SummonProperties 6837, totem slot 2) and 1312637
+// (6838, slot 3). Always casting 1293248 put every hawk in slot 2, so a second dive dismissed the first hawk (_barselon_, RU Discord
+// 11-30: "using it again removes the first hawk though 2 should be up"). The dive takes a free slot; with both taken it replaces the hawk
+// with the least time left.
+class classic_spell_hun_summon_hawk_missile : public SpellScript
+{
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_HUNTER_SUMMON_HAWK_ASSAULT, SPELL_HUNTER_SUMMON_HAWK_ASSAULT_2 });
+    }
+
+    static TempSummon* HawkIn(Unit* hunter, SummonSlot slot)
+    {
+        ObjectGuid const guid = hunter->m_SummonSlot[slot];
+        if (guid.IsEmpty())
+            return nullptr;
+        Creature* hawk = ObjectAccessor::GetCreature(*hunter, guid);
+        return hawk && hawk->IsAlive() ? hawk->ToTempSummon() : nullptr;
+    }
+
+    void HandleDummy(SpellEffIndex /*effIndex*/)
+    {
+        Unit* hunter = GetCaster();
+        Unit* target = GetHitUnit();
+        if (!hunter || !target || !target->IsAlive())
+            return;
+
+        TempSummon const* first = HawkIn(hunter, SUMMON_SLOT_TOTEM_2);
+        TempSummon const* second = HawkIn(hunter, SUMMON_SLOT_TOTEM_3);
+        uint32 spellId = SPELL_HUNTER_SUMMON_HAWK_ASSAULT;
+        if (first && (!second || second->GetTimer() < first->GetTimer()))
+            spellId = SPELL_HUNTER_SUMMON_HAWK_ASSAULT_2;
+
+        hunter->CastSpell(target, spellId, CastSpellExtraArgs(TRIGGERED_FULL_MASK).SetTriggeringSpell(GetSpell()));
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(classic_spell_hun_summon_hawk_missile::HandleDummy, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
+// 1293248 / 1312637 - Summon Hawk (the 18 s hawk, slot 2 / slot 3): a guardian only joins a fight its owner is in, and a hunter shooting from range is often not yet
+// in combat with the dive's target, so the fresh hawk is sent at the enemy the dive struck (the cast's explicit target).
+class classic_spell_hun_summon_hawk_assault : public SpellScript
+{
+    void HandleAfterCast()
+    {
+        Unit* hunter = GetCaster();
+        Unit* target = GetExplTargetUnit();
+        if (!hunter || !target || !target->IsAlive())
+            return;
+
+        // the new hawk lands already attacking the struck enemy (live: target and ATTACK_START in the summon packet)
+        SendIdleHawksAt(hunter, target);
+    }
+
+    void Register() override
+    {
+        AfterCast += SpellCastFn(classic_spell_hun_summon_hawk_assault::HandleAfterCast);
+    }
+};
+
+// Hawk 264850, the 18 s assault of Summon Hawk (1293248 / 1312637, SummonProperties 6837 / 6838: an allied guardian in totem slot 2 / 3, so
+// the client shows it under the player like a totem). A guardian a player owns has no threat list: its default script looked for an enemy
+// attacking it or its owner, found none while the hunter shot from range, left the fight after the first hit and went home to the
+// hunter (RU Discord, Gire, 11-22: "the hawk only strikes once and disappears, it does not stay for 18 s"). This script keeps on the enemy
+// the dive struck, then on the hunter's target, until the summon runs out; with nothing to fight it follows the hunter. It never evades.
+struct classic_npc_hunter_hawk : public CreatureAI
+{
+    explicit classic_npc_hunter_hawk(Creature* creature) : CreatureAI(creature) { }
+
+    void JustEngagedWith(Unit* who) override
+    {
+        if (_target.IsEmpty() && who)
+            _target = who->GetGUID();
+    }
+
+    void AttackStart(Unit* victim) override
+    {
+        if (!victim)
+            return;
+        _target = victim->GetGUID();
+        CreatureAI::AttackStart(victim);
+    }
+
+    void EnterEvadeMode(EvadeReason /*why*/) override { }
+
+    void UpdateAI(uint32 /*diff*/) override
+    {
+        Unit* victim = me->GetVictim();
+        if (victim && Fightable(victim))
+        {
+            // The summon lands already attacking (AfterCast of the summon spell), but CreatureAI::JustAppeared then clears the motion
+            // and makes it follow the hunter, because a player's guardian has no threat list and so counts as not engaged. The hawk
+            // kept its victim and swung only while that enemy stood next to it: one hit, then back at the hunter's side (row 590,
+            // dev probe 12-11: victim set, melee state on, follow movement, 3-19 yd from the enemy for the rest of its 18 s).
+            if (!me->HasUnitState(UNIT_STATE_LOST_CONTROL) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                me->GetMotionMaster()->MoveChase(victim);
+            return;
+        }
+
+        Unit* next = nullptr;
+        if (Unit* target = ObjectAccessor::GetUnit(*me, _target); target && Fightable(target))
+            next = target;
+        else if (Unit* owner = me->GetOwner())
+            next = OwnerTarget(owner);
+
+        if (next)
+        {
+            AttackStart(next);
+            return;
+        }
+
+        if (me->GetVictim())
+            me->AttackStop();
+        if (Unit* owner = me->GetOwner(); owner && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE)
+            me->GetMotionMaster()->MoveFollow(owner, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
+    }
+
+private:
+    bool Fightable(Unit* unit) const
+    {
+        return unit->IsAlive() && me->IsValidAttackTarget(unit) && me->IsWithinDistInMap(unit, 60.0f);
+    }
+
+    // The hunter's enemy: the melee victim, else the target of the shot it repeats (Auto Shot sets no victim on the hunter), else the
+    // nearest enemy the hunter or a member of its group is in combat with. Live (row 497, 30 Nov and 1 Dec captures): a hawk whose enemy
+    // died went to another mob already fighting the group (0.0-1.5 s), never to an uninvolved one and never off a living enemy.
+    Unit* OwnerTarget(Unit* owner) const
+    {
+        if (Unit* ownerVictim = owner->GetVictim(); ownerVictim && Fightable(ownerVictim))
+            return ownerVictim;
+        if (Spell const* shot = owner->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+            if (Unit* shotTarget = shot->m_targets.GetUnitTarget(); shotTarget && Fightable(shotTarget))
+                return shotTarget;
+
+        Unit* nearest = NearestCombatEnemy(owner, nullptr, 0.0f);
+        if (nearest)
+            return nearest;
+        if (Player* player = owner->ToPlayer())
+            if (Group* group = player->GetGroup())
+                for (GroupReference const& itr : group->GetMembers())
+                    if (Player* member = itr.GetSource(); member && member != player && member->IsInMap(me))
+                        nearest = NearestCombatEnemy(member, nearest, nearest ? me->GetDistance(nearest) : 0.0f);
+        return nearest;
+    }
+
+    Unit* NearestCombatEnemy(Unit* who, Unit* nearest, float nearestDist) const
+    {
+        for (auto const& [guid, ref] : who->GetCombatManager().GetPvECombatRefs())
+        {
+            Unit* enemy = ref->GetOther(who);
+            if (!enemy || !Fightable(enemy))
+                continue;
+            float const dist = me->GetDistance(enemy);
+            if (!nearest || dist < nearestDist)
+            {
+                nearest = enemy;
+                nearestDist = dist;
+            }
+        }
+        return nearest;
+    }
+
+    ObjectGuid _target;
+};
+
+// 2641 - Dismiss Pet: "Summoned Hawks are now dismissed when the Dismiss Pet spell is completed" (WoW Forever 71139, Nov 25). The hawks
+// (264850, Summon Hawk) are guardians in totem slots, not the hunter's pet, so the pet's dismissal never reached them. Ported from
+// Everlake (buildthehomelab/wow-trinitycore-everlake acedfc2a, GPL-3.0), with thanks.
+class classic_spell_hun_dismiss_pet_hawks : public SpellScript
+{
+    static constexpr uint32 NPC_SUMMONED_HAWK = 264850;
+    static constexpr float HawkSearchRange = 100.0f;
+
+    void DismissHawks()
+    {
+        Unit* hunter = GetCaster();
+        if (!hunter)
+            return;
+
+        std::list<Creature*> hawks;
+        hunter->GetCreatureListWithEntryInGrid(hawks, NPC_SUMMONED_HAWK, HawkSearchRange);
+        for (Creature* hawk : hawks)
+        {
+            TempSummon* summon = hawk->ToTempSummon();
+            if (summon && (hawk->GetOwnerGUID() == hunter->GetGUID() || summon->GetSummonerGUID() == hunter->GetGUID()))
+                summon->UnSummon();
+        }
+    }
+
+    void Register() override
+    {
+        AfterCast += SpellCastFn(classic_spell_hun_dismiss_pet_hawks::DismissHawks);
     }
 };
 
@@ -1877,9 +2162,6 @@ class classic_spell_hun_summon_hawk : public SpellScript
 ######*/
 
 // 1223755 - Focused Fire (hunter): "Increases all damage you and your pet deal by $s1% while your pet is active."
-// 1310728 - Quietus (rogue): "Your Sinister Strike, Ghostly Strike, and Hemorrhage abilities cause $m1% more damage against targets
-// below $m2% health." (rogue family flags 0x2 Sinister Strike, 0x4000000 Ghostly Strike, 0x2000000 Hemorrhage; Shiv and Poisoned Knife
-// "benefit from all talents that modify Sinister Strike")
 class classic_unit_talent_damage_mods : public UnitScript
 {
 public:
@@ -1910,37 +2192,55 @@ public:
                 return float(talent->GetAmount());
         }
 
+        // WoW Forever's Summon Hawk takes the hunter's damage done, Focused Fire included while the tamed pet is out (wowsims/forever, MIT,
+        // docs/evidence EV-0073)
+        if (Player const* hunter = GetSummonHawkHunter(attacker))
+        {
+            AuraEffect const* talent = hunter->GetAuraEffect(SPELL_HUNTER_FOCUSED_FIRE, EFFECT_0);
+            Pet* pet = hunter->GetPet();
+            return talent && pet && pet->IsAlive() ? float(talent->GetAmount()) : 0.0f;
+        }
+
         return 0.0f;
     }
 
-    static float GetQuietusPct(Unit const* target, Unit const* attacker, SpellInfo const* spellInfo)
+    static Player const* GetSummonHawkHunter(Unit const* attacker)
     {
-        if (!target || !attacker || !spellInfo || !attacker->IsPlayer() || spellInfo->SpellFamilyName != SPELLFAMILY_ROGUE)
+        if (attacker->GetTypeId() != TYPEID_UNIT || attacker->GetEntry() != PET_HUNTER_HAWK || !attacker->IsGuardian())
+            return nullptr;
+
+        Unit const* owner = attacker->GetOwner();
+        return owner ? owner->ToPlayer() : nullptr;
+    }
+
+    // 19616 - Unleashed Fury: "Increases the damage done by your pets and hawks by $s1%." The tamed pet takes it through the spell modifier
+    // on its Tamed Pet Passive (8875); the hawk has no such passive, so it reads the hunter's talent here (EV-0073).
+    static float GetHawkUnleashedFuryPct(Unit const* attacker)
+    {
+        if (!attacker)
             return 0.0f;
 
-        if (!(spellInfo->SpellFamilyFlags[0] & 0x06000002) && spellInfo->Id != SPELL_ROGUE_SHIV_STRIKE && spellInfo->Id != SPELL_ROGUE_POISONED_KNIFE_STRIKE)
-            return 0.0f;
+        if (Player const* hunter = GetSummonHawkHunter(attacker))
+            if (AuraEffect const* talent = hunter->GetAuraEffect(SPELL_HUNTER_HAWK_UNLEASHED_FURY, EFFECT_0))
+                return float(talent->GetAmount());
 
-        AuraEffect const* bonus = attacker->GetAuraEffect(SPELL_ROGUE_QUIETUS, EFFECT_0);
-        AuraEffect const* threshold = attacker->GetAuraEffect(SPELL_ROGUE_QUIETUS, EFFECT_1);
-        if (!bonus || !threshold || !target->HealthBelowPct(float(threshold->GetAmount())))
-            return 0.0f;
-
-        return float(bonus->GetAmount());
+        return 0.0f;
     }
 
     void ModifyMeleeDamage(Unit* /*target*/, Unit* attacker, uint32& damage) override
     {
         if (float pct = GetFocusedFirePct(attacker); pct > 0.0f)
             AddPct(damage, pct);
+        if (float pct = GetHawkUnleashedFuryPct(attacker); pct > 0.0f)
+            AddPct(damage, pct);
     }
 
-    void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo) override
+    void ModifySpellDamageTaken(Unit* /*target*/, Unit* attacker, int32& damage, SpellInfo const* /*spellInfo*/) override
     {
         if (damage <= 0)
             return;
 
-        float pct = GetFocusedFirePct(attacker) + GetQuietusPct(target, attacker, spellInfo);
+        float pct = GetFocusedFirePct(attacker);
         if (pct > 0.0f)
             AddPct(damage, pct);
     }
@@ -2207,6 +2507,7 @@ void AddSC_classic_talents_warrior_rogue_hunter()
     RegisterSpellScript(classic_spell_warr_execute);
     RegisterSpellScript(classic_spell_warr_overpower_probe);
     RegisterSpellScript(classic_spell_warr_execute_damage_probe);
+    RegisterSpellScript(classic_spell_warr_execute_damage);
     RegisterSpellScript(classic_spell_warr_spearing_strike);
     RegisterSpellScript(classic_spell_warr_improved_whirlwind_closest);
 
@@ -2220,7 +2521,8 @@ void AddSC_classic_talents_warrior_rogue_hunter()
     RegisterSpellScript(classic_spell_rog_offhand_poison);
     RegisterSpellAndAuraScriptPair(classic_spell_rog_redirect, classic_spell_rog_redirect_aura);
     RegisterSpellScript(classic_spell_rog_mutilate_strike);
-    RegisterSpellScript(classic_spell_rog_ghostly_strike);
+    RegisterSpellScriptWithArgs(classic_spell_rog_dagger_weapon_percent, "classic_spell_rog_ghostly_strike", EFFECT_0, EFFECT_3);
+    RegisterSpellScriptWithArgs(classic_spell_rog_dagger_weapon_percent, "classic_spell_rog_hemorrhage", EFFECT_3, EFFECT_4);
 
     // hunter
     RegisterSpellScript(classic_spell_hun_entrapment_trap);
@@ -2234,6 +2536,10 @@ void AddSC_classic_talents_warrior_rogue_hunter()
     RegisterSpellScript(classic_spell_hun_readiness);
     RegisterSpellScript(classic_spell_hun_refocus);
     RegisterSpellScript(classic_spell_hun_summon_hawk);
+    RegisterSpellScript(classic_spell_hun_summon_hawk_missile);
+    RegisterSpellScript(classic_spell_hun_summon_hawk_assault);
+    RegisterCreatureAI(classic_npc_hunter_hawk);
+    RegisterSpellScript(classic_spell_hun_dismiss_pet_hawks);
     new classic_unit_hun_rapid_killing();
     RegisterSpellScript(classic_spell_hun_expose_prey);
     RegisterSpellScript(classic_spell_hun_mongoose_bite);
@@ -2243,7 +2549,7 @@ void AddSC_classic_talents_warrior_rogue_hunter()
     RegisterSpellScript(classic_spell_hun_lone_wolf);
     RegisterSpellScript(classic_spell_talent_ability_proc_chance);
 
-    // Focused Fire, Quietus
+    // Focused Fire
     new classic_unit_talent_damage_mods();
     new classic_warrior_talent_data_log();
     new classic_talent_coverage_log();

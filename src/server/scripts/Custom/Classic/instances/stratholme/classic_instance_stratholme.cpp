@@ -19,6 +19,7 @@
 
 #include "ScriptMgr.h"
 #include "Creature.h"
+#include "CreatureAI.h"
 #include "GameObject.h"
 #include "InstanceScript.h"
 #include "Log.h"
@@ -131,6 +132,7 @@ enum ClassicStratholmeEncounterBosses : uint32
     CSTRAT_ENC_MALOWN = 16,
     CSTRAT_ENC_SKUL = 17,
     CSTRAT_ENC_STONESPINE = 18,
+    CSTRAT_ENC_JARIEN_SOTHOS = 19,
     CSTRAT_ENC_MAX
 };
 
@@ -155,7 +157,9 @@ constexpr ClassicDungeonBossEntry ClassicStratholmeEncounterBossEntries[] =
     { CSTRAT_ENC_EZRA, 11058 }, // Ezra Grimm
     { CSTRAT_ENC_MALOWN, 11143 }, // Postmaster Malown
     { CSTRAT_ENC_SKUL, 10393 }, // Skul
-    { CSTRAT_ENC_STONESPINE, 10809 } // Stonespine
+    { CSTRAT_ENC_STONESPINE, 10809 }, // Stonespine
+    { CSTRAT_ENC_JARIEN_SOTHOS, 16101 }, // Jarien (Dungeon Set 2 summon, client 71346)
+    { CSTRAT_ENC_JARIEN_SOTHOS, 16102 } // Sothos
 };
 }
 
@@ -191,7 +195,8 @@ public:
                 { CSTRAT_ENC_EZRA, {{ 2797 }} },
                 { CSTRAT_ENC_MALOWN, {{ 2798 }} },
                 { CSTRAT_ENC_SKUL, {{ 2799 }} },
-                { CSTRAT_ENC_STONESPINE, {{ 2800 }} }
+                { CSTRAT_ENC_STONESPINE, {{ 2800 }} },
+                { CSTRAT_ENC_JARIEN_SOTHOS, {{ 3760 }} }
             };
             LoadDungeonEncounterData(encounters);
             Initialize();
@@ -203,6 +208,23 @@ public:
         {
             InstanceScript::OnCreatureRemove(creature);
             _encounterTracker.OnCreatureRemove(creature);
+
+            // A killed abomination leaves the map when its corpse decays (VMaNGOS kept dead creatures on the map until respawn).
+            // TYPE_RAMSTEIN counts every guid it cannot find as still alive, so a slow clear of the Slaughter Square never
+            // summoned Ramstein: forget the abominations that leave the map dead. One that leaves alive (grid unload) still counts.
+            switch (creature->GetEntry())
+            {
+                case NPC_ABOM_BILE:
+                case NPC_ABOM_VENOM:
+                    if (!creature->IsAlive())
+                    {
+                        abomnationGUID.erase(creature->GetGUID());
+                        slaugtherAboGUID.remove(creature->GetGUID());
+                    }
+                    break;
+                default:
+                    break;
+            }
         }
 
         uint32 m_auiEncounter[STRAT_MAX_ENCOUNTER];
@@ -622,7 +644,7 @@ public:
                             SummonRamstein();
                         }
                         else
-                            TC_LOG_DEBUG("scripts", "Instance Stratholme: {} Abomnation left to kill.", uiCount);
+                            TC_LOG_INFO("scripts", "Instance Stratholme {}: {} abominations left to kill before Ramstein.", instance->GetInstanceId(), uiCount);
                         m_summoningRammstein = false;
                     }
                     if (uiData == DONE) // on ramstein death OK
@@ -1035,7 +1057,10 @@ public:
 
         void SummonRamstein()
         {
-            if (TempSummon* pRamstein = SummonInMap(NPC_RAMSTEIN, 4032.35f, -3380.567f, 119.739571f, 4.7614f, TEMPSUMMON_TIMED_OR_DEAD_DESPAWN, 1800000))
+            // He stays until he is killed, as on live. A 30 min timed despawn (VMaNGOS) left the instance holding his guid with no
+            // Ramstein on the map: the abominations' deaths then take the "already summoned" path, he never comes back, and the
+            // Baron stays unattackable for the rest of the run (Fox's report, 27 Nov).
+            if (TempSummon* pRamstein = SummonInMap(NPC_RAMSTEIN, 4032.35f, -3380.567f, 119.739571f, 4.7614f, TEMPSUMMON_DEAD_DESPAWN, 0))
             {
                 pRamstein->GetMotionMaster()->MovePoint(0, 4033.009f, -3404.3293f, 115.3554f);
                 pRamstein->SetHomePosition(4033.009f, -3404.3293f, 115.3554f, 4.788970f);
@@ -1083,7 +1108,45 @@ public:
     }
 };
 
+// Event 5225, the "triggeredEvent" of chest 176248 (Premium Grimm Tobacco, Ezra Grimm's smoke shop): opening the box brings out Ezra
+// Grimm (11058, quest 5214 "The Great Ezra Grimm"; he carries the tobacco). WoW Forever hotfix of 9 December 2026: "Premium Grimm Tobacco
+// should now reliably spawn Ezra Grimm". Once per instance: not while one is alive nearby, not after he has been killed.
+class classic_event_stratholme_premium_grimm_tobacco : public EventScript
+{
+public:
+    classic_event_stratholme_premium_grimm_tobacco() : EventScript("classic_event_stratholme_premium_grimm_tobacco") { }
+
+    static constexpr uint32 NPC_EZRA_GRIMM = 11058;
+
+    // TC: object = the event target (the box), invoker = the player who opened it
+    void OnTrigger(WorldObject* object, WorldObject* invoker, uint32 /*eventId*/) override
+    {
+        Player* player = invoker ? invoker->ToPlayer() : nullptr;
+        if (!player || !object)
+            return;
+
+        InstanceScript* instance = player->GetInstanceScript();
+        if (!instance || instance->GetBossState(CSTRAT_ENC_EZRA) == DONE)
+            return;
+
+        if (player->FindNearestCreature(NPC_EZRA_GRIMM, 100.0f, true))
+            return;
+
+        // where the world's old event_scripts row for 5225 put him (VMaNGOS data, removed by world 2026_12_10_32: it spawned a
+        // second Ezra on every opening of the box)
+        Position pos(3487.05f, -3289.75f, 131.79f);
+        pos.SetOrientation(pos.GetAbsoluteAngle(player));
+
+        if (TempSummon* ezra = object->SummonCreature(NPC_EZRA_GRIMM, pos, TEMPSUMMON_DEAD_DESPAWN))
+        {
+            ezra->setActive(true);
+            ezra->AI()->AttackStart(player);
+        }
+    }
+};
+
 void AddSC_classic_instance_stratholme()
 {
     new classic_instance_stratholme();
+    new classic_event_stratholme_premium_grimm_tobacco();
 }

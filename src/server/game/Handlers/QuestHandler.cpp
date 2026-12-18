@@ -160,6 +160,12 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPackets::Quest::QuestG
 
     (void)CLOSE_GOSSIP_CLEAR_SHARING_INFO.release();
 
+    // The client can end the quest giver interaction (CMSG_CLOSE_INTERACTION) while the quest details are still on screen, so the
+    // interaction we see here may already be gone. Remember it, so only an interaction the accept itself starts keeps the window open.
+    InteractionData const& interaction = _player->PlayerTalkClass->GetInteractionData();
+    ObjectGuid const interactionSourceBefore = interaction.SourceGuid;
+    PlayerInteractionType const interactionTypeBefore = interaction.Type;
+
     _player->AddQuestAndCheckCompletion(quest, object);
 
     if (quest->IsPushedToPartyOnAccept())
@@ -202,7 +208,8 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPackets::Quest::QuestG
             launchGossip(go);
     }
     // do not close gossip if quest accept script started a new interaction
-    else if (!_player->PlayerTalkClass->GetInteractionData().IsInteractingWith(object->GetGUID(), PlayerInteractionType::QuestGiver))
+    else if (!interaction.IsInteractingWith(object->GetGUID(), PlayerInteractionType::QuestGiver)
+        && (interaction.SourceGuid != interactionSourceBefore || interaction.Type != interactionTypeBefore))
         _player->PlayerTalkClass->GetInteractionData().IsLaunchedByQuest = true;
     else
         _player->PlayerTalkClass->SendCloseGossip();
@@ -463,6 +470,7 @@ void WorldSession::HandleQuestLogRemoveQuest(WorldPackets::Quest::QuestLogRemove
             _player->AbandonQuest(questId); // remove all quest items player received before abandoning quest. Note, this does not remove normal drop items that happen to be quest requirements.
             _player->DespawnPersonalSummonsForQuest(questId);
 
+            sScriptMgr->OnPlayerQuestAbandon(_player, questId);
 #ifdef ELUNA
             if (Eluna* e = GetPlayer()->GetEluna())
                 e->OnQuestAbandon(_player, questId);
@@ -498,12 +506,15 @@ void WorldSession::HandleQuestConfirmAccept(WorldPackets::Quest::QuestConfirmAcc
     if (_player->GetSharedQuestID() != uint32(packet.QuestID))
         return;
 
+    // Read the sharer before clearing: ClearQuestSharingInfo() empties it, and a shared escort quest could then never be joined
+    // from the confirm popup (TortoiseBots' forever-agent notes, 2026-12-01).
+    ObjectGuid const sharerGuid = _player->GetPlayerSharingQuest();
     _player->ClearQuestSharingInfo();
     Quest const* quest = sObjectMgr->GetQuestTemplate(packet.QuestID);
     if (!quest)
         return;
 
-    Player* originalPlayer = ObjectAccessor::FindPlayer(_player->GetPlayerSharingQuest());
+    Player* originalPlayer = ObjectAccessor::FindPlayer(sharerGuid);
     if (!originalPlayer)
         return;
 

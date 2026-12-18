@@ -46,6 +46,7 @@
 #include "Log.h"
 #include "Loot.h"
 #include "LootMgr.h"
+#include "LossOfControl.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -2748,6 +2749,15 @@ int64 Spell::GetCorpseTargetCountForEffect(SpellEffIndex effect) const
     });
 }
 
+// SPELL_ATTR1_THREAT_ONLY_ON_MISS: a hit leaves the target out of combat, only a failed cast engages it (Pick Pocket, Mind Soothe, Soothe
+// Animal). Pick Pocket put the rogue and the mark in combat on every success, and the mark came after the rogue once it walked off 30-40 y
+// (RU Discord, Nursa, 11-22). A spell with damage over time (the pets' Scorpid Poison carries the flag too) keeps its combat.
+static bool NoCombatOnHit(SpellInfo const* spellInfo, SpellMissInfo missCondition)
+{
+    return missCondition == SPELL_MISS_NONE && spellInfo->HasAttribute(SPELL_ATTR1_THREAT_ONLY_ON_MISS) &&
+        !spellInfo->HasAura(SPELL_AURA_PERIODIC_DAMAGE);
+}
+
 void Spell::TargetInfo::PreprocessTarget(Spell* spell)
 {
     Unit* unit = spell->m_caster->GetGUID() == TargetGUID ? spell->m_caster->ToUnit() : ObjectAccessor::GetUnit(*spell->m_caster, TargetGUID);
@@ -2767,7 +2777,8 @@ void Spell::TargetInfo::PreprocessTarget(Spell* spell)
     else if (MissCondition == SPELL_MISS_REFLECT && ReflectResult == SPELL_MISS_NONE)
         _spellHitTarget = spell->m_caster->ToUnit();
 
-    if (spell->m_originalCaster && MissCondition != SPELL_MISS_EVADE && !spell->m_originalCaster->IsFriendlyTo(unit) && (!spell->m_spellInfo->IsPositive() || spell->m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (spell->m_spellInfo->HasInitialAggro() || unit->IsEngaged()))
+    if (spell->m_originalCaster && MissCondition != SPELL_MISS_EVADE && !spell->m_originalCaster->IsFriendlyTo(unit) && (!spell->m_spellInfo->IsPositive() || spell->m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (spell->m_spellInfo->HasInitialAggro() || unit->IsEngaged()) &&
+        !NoCombatOnHit(spell->m_spellInfo, MissCondition))
         unit->SetInCombatWith(spell->m_originalCaster);
 
     // if target is flagged for pvp also flag caster if a player
@@ -3031,7 +3042,14 @@ void Spell::TargetInfo::DoDamageAndTriggers(Spell* spell)
                 // EV-0021, docs/rulings R-0041).
                 bool const requiresShield = spell->m_spellInfo->EquippedItemClass == ITEM_CLASS_ARMOR
                     && (spell->m_spellInfo->EquippedItemSubClassMask & (1 << ITEM_SUBCLASS_ARMOR_SHIELD));
-                if (spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_MELEE || spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_RANGED)
+                // WoW Forever hotfixes of 11 and 13 Nov 2026 (live push 113887, in the client files since 70959): the judgements of
+                // Righteousness, Fury, Light, Wisdom, Justice and the Crusader are ranged attacks (SpellCategories DefenseType 3) and
+                // trigger no melee item procs; Judgement of Command stays melee and still does. A ranged attack without a ranged weapon
+                // takes the main hand as its attack type (SpellInfo::GetAttackType), so the main hand's chance-on-hit spells and enchants
+                // rolled on every judgement. Only a ranged attack made with the ranged weapon hears that weapon's item procs. Credit:
+                // Everlake (buildthehomelab, GPL-3) found it first.
+                bool const rangedWithWeapon = spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_RANGED && spell->m_spellInfo->GetAttackType() == RANGED_ATTACK;
+                if (spell->m_spellInfo->DmgClass == SPELL_DAMAGE_CLASS_MELEE || rangedWithWeapon)
                     if (!spell->m_spellInfo->HasAttribute(SPELL_ATTR0_CANCELS_AUTO_ATTACK_COMBAT) && !spell->m_spellInfo->HasAttribute(SPELL_ATTR4_SUPPRESS_WEAPON_PROCS) && !requiresShield)
                         caster->ToPlayer()->CastItemCombatSpell(*spellDamageInfo);
             }
@@ -3046,7 +3064,11 @@ void Spell::TargetInfo::DoDamageAndTriggers(Spell* spell)
         {
             if (Unit* unitCaster = spell->m_caster->ToUnit())
             {
-                unitCaster->AtTargetAttacked(unit, spell->m_spellInfo->HasInitialAggro());
+                // A spell that only threatens on a miss (Pick Pocket, Mind Soothe, Soothe Animal) does not engage the target when it lands,
+                // here as in PreprocessTarget: a picked pocket put the mob in combat with the unseen rogue, so Sap then failed ("target is
+                // in combat") and the mob ran at the rogue from afar once Stealth ended (Discord 12-07, dmnyks).
+                if (!NoCombatOnHit(spell->m_spellInfo, MissCondition))
+                    unitCaster->AtTargetAttacked(unit, spell->m_spellInfo->HasInitialAggro());
 
                 if (spell->m_spellInfo->HasAttribute(SPELL_ATTR6_TAPS_IMMEDIATELY))
                     if (Creature* targetCreature = unit->ToCreature())
@@ -3263,6 +3285,13 @@ SpellMissInfo Spell::PreprocessSpellHit(Unit* unit, TargetInfo& hitInfo)
         else
             hitInfo.AuraDuration = Aura::CalcMaxDuration(m_spellInfo, origCaster, &m_powerCost);
 
+        // Classic: a passive aura put on by an item lasts while the item is worn, even if its spell has a duration. The Green Tower's
+        // equip spell 18097 (1% on being struck -> 17154) has a 30 s duration in the client data, so it fell off 30 s after equipping
+        // and the shield never procced again (row 681, greentower-1211 r2). vMaNGOS makes the same aura permanent (SpellAuraHolder,
+        // passive without a visual). 18097 is the only passive item spell with a set duration in the 1.60 data.
+        if (!m_castItemGUID.IsEmpty() && m_spellInfo->IsPassive() && hitInfo.AuraDuration > 0)
+            hitInfo.AuraDuration = -1;
+
         // unit is immune to aura if it was diminished to 0 duration
         if (!hitInfo.Positive && !unit->ApplyDiminishingToDuration(m_spellInfo, hitInfo.AuraDuration, origCaster, diminishLevel))
             if (std::all_of(std::begin(m_spellInfo->GetEffects()), std::end(m_spellInfo->GetEffects()), [](SpellEffectInfo const& effInfo) { return !effInfo.IsEffect() || effInfo.Effect == SPELL_EFFECT_APPLY_AURA; }))
@@ -3357,7 +3386,13 @@ void Spell::DoSpellEffectHit(Unit* unit, SpellEffectInfo const& spellEffectInfo,
                     }
 
                     if (refresh)
+                    {
                         hitInfo.HitAura->AddStaticApplication(unit, aura_effmask);
+                        // Classic 1.60: a refreshed crowd-control aura restarts the loss-of-control alert with its new time (a new
+                        // aura sends it from Unit::_ApplyAura; here the duration above already has diminishing returns in it)
+                        if (AuraApplication const* aurApp = hitInfo.HitAura->GetApplicationOfTarget(unit->GetGUID()))
+                            LossOfControl::SendAuraUpdate(aurApp, aurApp->GetEffectMask());
+                    }
                 }
             }
             else
@@ -5990,6 +6025,9 @@ void Spell::HandleThreatSpells()
         float threatToAdd = threat;
         if (ihit->MissCondition != SPELL_MISS_NONE)
             threatToAdd = 0.0f;
+        // a Pick Pocket that succeeds leaves no threat either (NoCombatOnHit): an entry on the mark's threat list engaged it with the rogue
+        if (NoCombatOnHit(m_spellInfo, ihit->MissCondition))
+            continue;
 
         Unit* target = ObjectAccessor::GetUnit(*unitCaster, ihit->TargetGUID);
         if (!target)
@@ -6100,8 +6138,9 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
             if ((IsAutoRepeat() || m_spellInfo->CategoryId == 76) && !m_caster->ToUnit()->isAttackReady(RANGED_ATTACK))
                 return SPELL_FAILED_DONT_REPORT;
 
-            // Classic 1.60: Auto Shot waits for its half-second wind-up like it waits for the swing timer (queued, shot on a later update)
-            if (m_spellInfo->Id == ClassicAutoShot::SpellId && !m_caster->ToUnit()->IsClassicAutoShotWindupDone())
+            // Classic 1.60: Auto Shot and a wand's Shoot wait for their half-second wind-up like they wait for the swing timer (queued,
+            // shot on a later update)
+            if (ClassicAutoShot::HasWindup(m_spellInfo->Id) && !m_caster->ToUnit()->IsClassicAutoShotWindupDone(m_spellInfo->Id))
                 return SPELL_FAILED_DONT_REPORT;
         }
     }
@@ -6127,8 +6166,16 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
 
     if (m_caster->GetTypeId() == TYPEID_PLAYER && VMAP::VMapFactory::createOrGetVMapManager()->isLineOfSightCalcEnabled())
     {
+        // Classic.ShapeshiftIndoorsRules: default 1 (enabled/restrict) keeps Vanilla behaviour,
+        // shapeshift forms are refused indoors; 0 allows them indoors
+        bool const allowShapeshiftIndoors = !sWorld->getBoolConfig(CONFIG_CLASSIC_SHAPESHIFT_INDOORS_RULES);
+        // Shapeshift spells either apply SPELL_AURA_MOD_SHAPESHIFT directly (Bear Form, Cat Form, …)
+        // or are dummy spells like Travel Form (783) that carry stance requirements instead
+        bool const isShapeshiftSpell = m_spellInfo->HasAura(SPELL_AURA_MOD_SHAPESHIFT) ||
+            (m_spellInfo->Stances | m_spellInfo->StancesNot) != 0;
         if (m_spellInfo->HasAttribute(SPELL_ATTR0_ONLY_OUTDOORS) &&
-            !m_caster->IsOutdoors())
+            !m_caster->IsOutdoors() &&
+            !(allowShapeshiftIndoors && isShapeshiftSpell))
             return SPELL_FAILED_ONLY_OUTDOORS;
 
         if (m_spellInfo->HasAttribute(SPELL_ATTR0_ONLY_INDOORS) &&
@@ -6309,9 +6356,16 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
     }
 
     // Check for line of sight for spells with dest
+    // A game object that needs no line of sight skips it here too, as it does for a unit target above and per target in CheckEffectTarget:
+    // an object has no height, so its ray runs along the floor, and on a cave or building floor (vmap) that ray hits the floor. Hunter traps
+    // in Razorfen Kraul went off and vanished without casting their blast (Explosive Trap 14315 takes the triggering unit's spot as dest).
     if (m_targets.HasDst())
-        if (!IsWithinLOS(m_caster, *m_targets.GetDstPos(), VMAP::ModelIgnoreFlags::M2))
-            return SPELL_FAILED_LINE_OF_SIGHT;
+    {
+        GameObject const* gobCaster = m_caster->ToGameObject();
+        if (!gobCaster || gobCaster->GetGOInfo()->GetRequireLOS())
+            if (!IsWithinLOS(m_caster, *m_targets.GetDstPos(), VMAP::ModelIgnoreFlags::M2))
+                return SPELL_FAILED_LINE_OF_SIGHT;
+    }
 
     // check pet presence
     if (Unit* unitCaster = m_caster->ToUnit())
@@ -6706,8 +6760,12 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                     return SPELL_FAILED_TARGET_UNSKINNABLE;
 
                 Creature* creature = m_targets.GetUnitTarget()->ToCreature();
-                Loot* loot = creature->GetLootForPlayer(m_caster->ToPlayer());
-                if (loot && (!loot->isLooted() || loot->loot_type == LOOT_SKINNING))
+                Player* skinner = m_caster->ToPlayer();
+                Loot* loot = creature->GetLootForPlayer(skinner);
+                // Loot only bots may take (a party bot's own quest drop, a world bot's kill it never looted) does not hold up a player's
+                // skinning; once skinned, that loot is gone as with any skinned corpse. A bot skinning still waits for every share.
+                bool const skinnerIsBot = skinner->GetSession() && skinner->GetSession()->IsBot();
+                if (loot && (loot->loot_type == LOOT_SKINNING || !(skinnerIsBot ? loot->isLooted() : loot->IsLootedExceptBotShares())))
                     return SPELL_FAILED_TARGET_NOT_LOOTED;
 
                 break;
@@ -6838,7 +6896,8 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
                 {
                     if (unitCaster->GetTypeId() == TYPEID_PLAYER)
                     {
-                        if (strict)                         //starting cast, trigger pet stun (cast by pet so it doesn't attack player)
+                        // the pet stun (32752) is not in the 1.60.1 client data: only cast it on a build that has it
+                        if (strict && sSpellMgr->GetSpellInfo(PET_SUMMONING_DISORIENTATION, DIFFICULTY_NONE)) //starting cast, trigger pet stun (cast by pet so it doesn't attack player)
                             if (Pet* pet = unitCaster->ToPlayer()->GetPet())
                                 pet->CastSpell(pet, PET_SUMMONING_DISORIENTATION, CastSpellExtraArgs(TRIGGERED_FULL_MASK)
                                     .SetOriginalCaster(pet->GetGUID())
@@ -7698,6 +7757,14 @@ SpellCastResult Spell::CheckRange(bool strict) const
     if (!strict && m_casttime == 0)
         return SPELL_CAST_OK;
 
+    // Classic 1.60: an effect a proc puts on the unit the triggering hit struck, whose own range is "Self Only" (range 1, 0 yd), has no
+    // range of its own: the hit that triggered it already reached that unit. Without this, Improved Starfire's stun 16922, Improved
+    // Concussive Shot's stun 19410 and the Bow and Gun Specialization effects failed on every ranged hit (only a target within combat
+    // reach was in range); cast-repeat on dev 11-24: 23 procs of 19410 from 100 Concussive Shots, every one refused.
+    if (m_triggeredByAuraSpell && m_spellInfo->RangeEntry && m_spellInfo->RangeEntry->ID == 1)
+        if (Unit const* target = m_targets.GetUnitTarget(); target && target != m_caster)
+            return SPELL_CAST_OK;
+
     auto [minRange, maxRange] = GetMinMaxRange(strict);
 
     // dont check max_range to strictly after cast
@@ -8232,6 +8299,11 @@ SpellCastResult Spell::CheckItems(int32* param1 /*= nullptr*/, int32* param2 /*=
                 if (!itemProto)
                     return SPELL_FAILED_CANT_BE_SALVAGED;
 
+                // The loot of an earlier cast on this item is still open. Closing it destroys the item, so a second cast would
+                // replace the loot (and with it the item) under its own spell effect.
+                if (item->m_loot)
+                    return SPELL_FAILED_ALREADY_OPEN;
+
                 Optional<uint16> disenchantSkillRequired = item->GetDisenchantSkillRequired();
                 if (!disenchantSkillRequired)
                     return SPELL_FAILED_CANT_BE_SALVAGED;
@@ -8281,6 +8353,9 @@ SpellCastResult Spell::CheckItems(int32* param1 /*= nullptr*/, int32* param2 /*=
                 //prevent prospecting in trade slot
                 if (item->GetOwnerGUID() != player->GetGUID())
                     return SPELL_FAILED_CANT_BE_PROSPECTED;
+                // the loot of an earlier cast on this stack is still open (see SPELL_EFFECT_DISENCHANT)
+                if (item->m_loot)
+                    return SPELL_FAILED_ALREADY_OPEN;
                 //Check for enough skill in jewelcrafting
                 uint32 item_prospectingskilllevel = item->GetTemplate()->GetRequiredSkillRank();
                 if (item_prospectingskilllevel > player->GetSkillValue(SKILL_JEWELCRAFTING))
@@ -8312,6 +8387,9 @@ SpellCastResult Spell::CheckItems(int32* param1 /*= nullptr*/, int32* param2 /*=
                 //prevent milling in trade slot
                 if (item->GetOwnerGUID() != player->GetGUID())
                     return SPELL_FAILED_CANT_BE_MILLED;
+                // the loot of an earlier cast on this stack is still open (see SPELL_EFFECT_DISENCHANT)
+                if (item->m_loot)
+                    return SPELL_FAILED_ALREADY_OPEN;
                 //Check for enough skill in inscription
                 uint32 item_millingskilllevel = item->GetTemplate()->GetRequiredSkillRank();
                 if (item_millingskilllevel > player->GetSkillValue(SKILL_INSCRIPTION))
@@ -8652,6 +8730,56 @@ bool Spell::CheckEffectTarget(Unit const* target, SpellEffectInfo const& spellEf
             break;
         default:
             break;
+    }
+
+    // WoW Forever: stat-increasing buffs do not apply to pets — their stats come from the hidden
+    // owner-scaling aura (415429/416189). Self-cast auras (the scaling passives), proc/offensive
+    // buffs and heals still apply.
+    if (sWorld->getBoolConfig(CONFIG_CLASSIC_PET_GEAR_SCALING) && target->IsPet() && target != m_caster)
+    {
+        switch (spellEffectInfo.ApplyAuraName)
+        {
+            case SPELL_AURA_MOD_STAT:
+            case SPELL_AURA_MOD_PERCENT_STAT:
+            case SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE:
+            case SPELL_AURA_MOD_ATTACK_POWER:
+            case SPELL_AURA_MOD_RANGED_ATTACK_POWER:
+            case SPELL_AURA_MOD_ATTACK_POWER_PCT:
+            case SPELL_AURA_MOD_RANGED_ATTACK_POWER_PCT:
+            case SPELL_AURA_MOD_DAMAGE_DONE:
+            case SPELL_AURA_MOD_DAMAGE_DONE_CREATURE:
+            case SPELL_AURA_MOD_DAMAGE_DONE_VERSUS:
+            case SPELL_AURA_MOD_HEALING:
+            case SPELL_AURA_MOD_HEALING_PCT:
+            case SPELL_AURA_MOD_HEALING_DONE:
+            case SPELL_AURA_MOD_HEALING_DONE_PERCENT:
+            case SPELL_AURA_MOD_RESISTANCE:
+            case SPELL_AURA_MOD_RESISTANCE_PCT:
+            case SPELL_AURA_MOD_BASE_RESISTANCE:
+            case SPELL_AURA_MOD_REGEN:
+            case SPELL_AURA_MOD_POWER_REGEN:
+            case SPELL_AURA_MOD_POWER_REGEN_PERCENT:
+            case SPELL_AURA_MOD_HEALTH_REGEN_PERCENT:
+            case SPELL_AURA_MOD_MANA_REGEN_INTERRUPT:
+            case SPELL_AURA_MOD_INCREASE_HEALTH:
+            case SPELL_AURA_MOD_INCREASE_HEALTH_PERCENT:
+            case SPELL_AURA_MOD_INCREASE_ENERGY:
+            case SPELL_AURA_MOD_INCREASE_ENERGY_PERCENT:
+            case SPELL_AURA_MOD_INCREASE_SPEED:
+            case SPELL_AURA_MOD_INCREASE_MOUNTED_SPEED:
+            case SPELL_AURA_MOD_INCREASE_SWIM_SPEED:
+            case SPELL_AURA_MOD_INCREASE_FLIGHT_SPEED:
+            case SPELL_AURA_MOD_RATING:
+            case SPELL_AURA_MOD_EXPERTISE:
+            case SPELL_AURA_MOD_WEAPON_CRIT_PERCENT:
+            case SPELL_AURA_MOD_SPELL_CRIT_CHANCE:
+            case SPELL_AURA_MOD_HIT_CHANCE:
+            case SPELL_AURA_MOD_SPELL_HIT_CHANCE:
+            case SPELL_AURA_MOD_ARMOR_PENETRATION_PCT:
+                return false;
+            default:
+                break;
+        }
     }
 
     // check for ignore LOS on the effect itself
@@ -8999,7 +9127,8 @@ void Spell::PreprocessSpellLaunch(TargetInfo& targetInfo)
         targetInfo.MissCondition = SPELL_MISS_IMMUNE;
 
     // This will only cause combat - the target will engage once the projectile hits (in Spell::TargetInfo::PreprocessTarget)
-    if (m_originalCaster && targetInfo.MissCondition != SPELL_MISS_EVADE && !m_originalCaster->IsFriendlyTo(targetUnit) && (!m_spellInfo->IsPositive() || m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (m_spellInfo->HasInitialAggro() || targetUnit->IsEngaged()))
+    if (m_originalCaster && targetInfo.MissCondition != SPELL_MISS_EVADE && !m_originalCaster->IsFriendlyTo(targetUnit) && (!m_spellInfo->IsPositive() || m_spellInfo->HasEffect(SPELL_EFFECT_DISPEL)) && (m_spellInfo->HasInitialAggro() || targetUnit->IsEngaged()) &&
+        !NoCombatOnHit(m_spellInfo, targetInfo.MissCondition))
         m_originalCaster->SetInCombatWith(targetUnit, true);
 
     Unit* unit = nullptr;
@@ -9259,7 +9388,7 @@ void Spell::FinishTargetProcessing()
 
 void Spell::LoadScripts()
 {
-    sScriptMgr->CreateSpellScripts(m_spellInfo->Id, m_loadedScripts, this);
+    sScriptMgr->CreateSpellScripts(m_spellInfo, m_loadedScripts, this);
     for (SpellScript* script : m_loadedScripts)
     {
         TC_LOG_DEBUG("spells", "Spell::LoadScripts: Script `{}` for spell `{}` is loaded now", script->GetScriptName(), m_spellInfo->Id);
