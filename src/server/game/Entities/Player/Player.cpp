@@ -5013,6 +5013,22 @@ float Player::GetTotalBaseModValue(BaseModGroup modGroup) const
     return m_auraBaseFlatMod[modGroup] * m_auraBasePctMod[modGroup];
 }
 
+float Player::GetMeleeCritFromAgility() const
+{
+    uint8 level = GetLevel();
+    uint32 pclass = GetClass();
+
+    if (level > 123)
+        level = 123;
+
+    PlayerExpectedStatEntry const* playerExpectedStat = DB2Manager::GetPlayerExpectedStat(Classes(pclass), level);
+    if (playerExpectedStat == nullptr)
+        return 0.0f;
+
+    float crit = 0.05f + GetStat(STAT_AGILITY) * playerExpectedStat->CritPerAgility;
+    return crit * 100.0f;
+}
+
 void Player::GetDodgeFromAgility(float &/*diminishing*/, float &/*nondiminishing*/) const
 {
     //// Table for base dodge values
@@ -5046,15 +5062,15 @@ void Player::GetDodgeFromAgility(float &/*diminishing*/, float &/*nondiminishing
     //     2.00f/1.15f     // Druid
     //};
 
-    //uint8 level = getLevel();
-    //uint32 pclass = getClass();
+    //uint8 level = GetLevel();
+    //uint32 pclass = GetClass();
 
-    //if (level >= sGtChanceToMeleeCritStore.GetTableRowCount())
-    //    level = sGtChanceToMeleeCritStore.GetTableRowCount() - 1;
+    //if (level > 123)
+    //    level = 123;
 
     //// Dodge per agility is proportional to crit per agility, which is available from DBC files
-    //GtChanceToMeleeCritEntry  const* dodgeRatio = sGtChanceToMeleeCritStore.EvaluateTable(level - 1, pclass - 1);
-    //if (dodgeRatio == nullptr || pclass > MAX_CLASSES)
+    //PlayerExpectedStatEntry const* playerExpectedStat = DB2Manager::GetPlayerExpectedStat(Classes(pclass), level);
+    //if (playerExpectedStat == nullptr || pclass > MAX_CLASSES)
     //    return;
 
     ///// @todo research if talents/effects that increase total agility by x% should increase non-diminishing part
@@ -5062,8 +5078,24 @@ void Player::GetDodgeFromAgility(float &/*diminishing*/, float &/*nondiminishing
     //float bonus_agility = GetStat(STAT_AGILITY) - base_agility;
 
     //// calculate diminishing (green in char screen) and non-diminishing (white) contribution
-    //diminishing = 100.0f * bonus_agility * dodgeRatio->ratio * crit_to_dodge[pclass-1];
-    //nondiminishing = 100.0f * (dodge_base[pclass-1] + base_agility * dodgeRatio->ratio * crit_to_dodge[pclass-1]);
+    //diminishing = 100.0f * bonus_agility * playerExpectedStat->CritPerAgility * crit_to_dodge[pclass-1];
+    //nondiminishing = 100.0f * (dodge_base[pclass-1] + base_agility * playerExpectedStat->CritPerAgility * crit_to_dodge[pclass-1]);
+}
+
+float Player::GetSpellCritFromIntellect() const
+{
+    uint8 level = GetLevel();
+    uint32 pclass = GetClass();
+
+    if (level > 123)
+        level = 123;
+
+    PlayerExpectedStatEntry const* playerExpectedStat = DB2Manager::GetPlayerExpectedStat(Classes(pclass), level);
+    if (playerExpectedStat == nullptr)
+        return 0.0f;
+
+    float crit = 0.05f + GetStat(STAT_INTELLECT) * playerExpectedStat->SpellCritPerIntellect;
+    return crit * 100.0f;
 }
 
 inline float GetGameTableColumnForCombatRating(GtCombatRatingsEntry const* row, uint32 rating)
@@ -6045,7 +6077,7 @@ void Player::SendActionButtons(uint32 state) const
     SendDirectMessage(packet.Write());
 }
 
-bool Player::IsActionButtonDataValid(uint8 button, uint64 action, uint8 type) const
+bool Player::IsActionButtonDataValid(uint16 button, uint64 action, uint8 type) const
 {
     if (button >= MAX_ACTION_BUTTONS)
     {
@@ -6122,7 +6154,7 @@ bool Player::IsActionButtonDataValid(uint8 button, uint64 action, uint8 type) co
     return true;
 }
 
-ActionButton* Player::AddActionButton(uint8 button, uint64 action, uint8 type)
+ActionButton* Player::AddActionButton(uint16 button, uint64 action, uint8 type)
 {
     if (!IsActionButtonDataValid(button, action, type))
         return nullptr;
@@ -6138,7 +6170,7 @@ ActionButton* Player::AddActionButton(uint8 button, uint64 action, uint8 type)
     return &ab;
 }
 
-void Player::RemoveActionButton(uint8 button)
+void Player::RemoveActionButton(uint16 button)
 {
     ActionButtonList::iterator buttonItr = m_actionButtons.find(button);
     if (buttonItr == m_actionButtons.end() || buttonItr->second.uState == ACTIONBUTTON_DELETED)
@@ -6153,7 +6185,7 @@ void Player::RemoveActionButton(uint8 button)
         GetName(), GetGUID().ToString(), button);
 }
 
-ActionButton const* Player::GetActionButton(uint8 button)
+ActionButton const* Player::GetActionButton(uint16 button)
 {
     ActionButtonList::iterator buttonItr = m_actionButtons.find(button);
     if (buttonItr == m_actionButtons.end() || buttonItr->second.uState == ACTIONBUTTON_DELETED)
@@ -9381,7 +9413,7 @@ uint8 Player::FindEquipSlot(Item const* item, uint8 slot, bool swap) const
     if (slot != NULL_SLOT)
     {
         if (swap || !GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
-            if (advstd::ranges::contains(slots, slot))
+            if (std::ranges::contains(slots, slot))
                 return slot;
     }
     else
@@ -11817,12 +11849,13 @@ void Player::QuickEquipItem(uint16 pos, Item* pItem)
 
 void Player::SetVisibleItemSlot(uint8 slot, Item const* item)
 {
-    auto setVisibleItemSlot = [this](uint32 slot, int32 itemId, int32 secondaryItemModifiedAppearanceId, int32 conditionalItemAppearanceId,
+    auto setVisibleItemSlot = [this](uint32 slot, int32 itemId, int32 originalItemId, int32 secondaryItemModifiedAppearanceId, int32 conditionalItemAppearanceId,
         uint16 itemAppearanceModId, uint16 itemVisual, uint32 itemModifiedAppearanceId, TransmogOutfitSlotOption transmogSlotOption,
         TransmogOutfitSlotOptionSheatheCategory sheatheCategory, bool hasTransmog, bool hasIllusion)
     {
         auto itemField = m_values.ModifyValue(&Player::m_playerData).ModifyValue(&UF::PlayerData::VisibleItems, slot);
         SetUpdateFieldValue(itemField.ModifyValue(&UF::VisibleItem::ItemID), itemId);
+        SetUpdateFieldValue(itemField.ModifyValue(&UF::VisibleItem::OriginalItemID), originalItemId);
         SetUpdateFieldValue(itemField.ModifyValue(&UF::VisibleItem::SecondaryItemModifiedAppearanceID), secondaryItemModifiedAppearanceId);
         SetUpdateFieldValue(itemField.ModifyValue(&UF::VisibleItem::ConditionalItemAppearanceID), conditionalItemAppearanceId);
         SetUpdateFieldValue(itemField.ModifyValue(&UF::VisibleItem::ItemAppearanceModID), itemAppearanceModId);
@@ -11933,11 +11966,11 @@ void Player::SetVisibleItemSlot(uint8 slot, Item const* item)
             }
         }
 
-        setVisibleItemSlot(slot, itemId, secondaryItemModifiedAppearanceId, conditionalItemAppearanceId, itemAppearanceModId,
+        setVisibleItemSlot(slot, itemId, item->GetEntry(), secondaryItemModifiedAppearanceId, conditionalItemAppearanceId, itemAppearanceModId,
             itemVisual, itemModifiedAppearanceId, transmogSlotOption, sheatheCategory, hasTransmog, hasIllusion);
     }
     else
-        setVisibleItemSlot(slot, 0, 0, 0, 0, 0, 0, TransmogOutfitSlotOption::None, TransmogOutfitSlotOptionSheatheCategory::Default, false, false);
+        setVisibleItemSlot(slot, 0, 0, 0, 0, 0, 0, 0, TransmogOutfitSlotOption::None, TransmogOutfitSlotOptionSheatheCategory::Default, false, false);
 }
 
 void Player::VisualizeItem(uint8 slot, Item* pItem)
@@ -14277,7 +14310,8 @@ void Player::OnGossipSelect(WorldObject* source, int32 gossipOptionId, uint32 me
             PlayerInteractionType::AccountBanker, PlayerInteractionType::ProfessionRespec, PlayerInteractionType::CornerstoneInteraction,
             PlayerInteractionType::CreateGuildNeighborhood, PlayerInteractionType::NeighborhoodCharter, PlayerInteractionType::GuildRename,
             PlayerInteractionType::OpenNeighborhoodCharterConfirmation, PlayerInteractionType::ItemUpgrade, PlayerInteractionType::OpenHouseFinder,
-            PlayerInteractionType::TieredEntrance, PlayerInteractionType::RewardsShop
+            PlayerInteractionType::TieredEntrance, PlayerInteractionType::PetUntrainer, PlayerInteractionType::None, PlayerInteractionType::None,
+            PlayerInteractionType::RewardsShop
         };
 
         PlayerInteractionType interactionType = GossipOptionNpcToInteractionType[AsUnderlyingType(gossipOptionNpc)];
@@ -14755,10 +14789,11 @@ void Player::AddQuestAndCheckCompletion(Quest const* quest, Object* questGiver)
             Item* item = static_cast<Item*>(questGiver);
             sScriptMgr->OnQuestAccept(this, item, quest);
 
-            // There are two cases where the source item is not destroyed when the quest is accepted:
+            // There are three cases where the source item is not destroyed when the quest is accepted:
+            // - It is flagged ITEM_FLAG3_DONT_DESTROY_ON_QUEST_ACCEPT
             // - It is required to finish the quest, and is an unique item
             // - It is the same item present in the source item field (item that would be given on quest accept)
-            bool destroyItem = true;
+            bool destroyItem = !item->GetTemplate()->HasFlag(ITEM_FLAG3_DONT_DESTROY_ON_QUEST_ACCEPT);
 
             for (QuestObjective const& obj : quest->GetObjectives())
             {
@@ -17779,8 +17814,8 @@ void Player::_LoadTransmogCustomSets(PreparedQueryResult result)
     //SELECT setguid, setindex, name, iconname, ignore_mask, appearance0, appearance1, appearance2, appearance3, appearance4,
     //             10           11           12           13           14            15            16            17            18            19            20            21
     //    appearance5, appearance6, appearance7, appearance8, appearance9, appearance10, appearance11, appearance12, appearance13, appearance14, appearance15, appearance16,
-    //              22            23               24              25
-    //    appearance17, appearance18, mainHandEnchant, offHandEnchant FROM character_transmog_outfits WHERE guid = ? ORDER BY setindex
+    //              22            23               24              25             26
+    //    appearance17, appearance18, mainHandEnchant, offHandEnchant, rangedEnchant FROM character_transmog_outfits WHERE guid = ? ORDER BY setindex
     if (!result)
         return;
 
@@ -19071,7 +19106,7 @@ void Player::_LoadActions(PreparedQueryResult result)
         do
         {
             Field* fields = result->Fetch();
-            uint8 button = fields[0].GetUInt8();
+            uint16 button = fields[0].GetUInt16();
             uint64 action = fields[1].GetUInt64();
             uint8 type = fields[2].GetUInt8();
 
@@ -20991,7 +21026,7 @@ void Player::_SaveActions(CharacterDatabaseTransaction trans)
                 stmt->setUInt64(0, GetGUID().GetCounter());
                 stmt->setUInt8(1, GetActiveTalentGroup());
                 stmt->setInt32(2, traitConfigId);
-                stmt->setUInt8(3, itr->first);
+                stmt->setUInt16(3, itr->first);
                 stmt->setUInt64(4, itr->second.GetAction());
                 stmt->setUInt8(5, uint8(itr->second.GetType()));
                 trans->Append(stmt);
@@ -21004,7 +21039,7 @@ void Player::_SaveActions(CharacterDatabaseTransaction trans)
                 stmt->setUInt64(0, itr->second.GetAction());
                 stmt->setUInt8(1, uint8(itr->second.GetType()));
                 stmt->setUInt64(2, GetGUID().GetCounter());
-                stmt->setUInt8(3, itr->first);
+                stmt->setUInt16(3, itr->first);
                 stmt->setUInt8(4, GetActiveTalentGroup());
                 stmt->setInt32(5, traitConfigId);
                 trans->Append(stmt);
@@ -21015,7 +21050,7 @@ void Player::_SaveActions(CharacterDatabaseTransaction trans)
             case ACTIONBUTTON_DELETED:
                 stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_ACTION_BY_BUTTON_SPEC);
                 stmt->setUInt64(0, GetGUID().GetCounter());
-                stmt->setUInt8(1, itr->first);
+                stmt->setUInt16(1, itr->first);
                 stmt->setUInt8(2, GetActiveTalentGroup());
                 stmt->setInt32(3, traitConfigId);
                 trans->Append(stmt);
@@ -24495,7 +24530,7 @@ void Player::ReportedAfkBy(Player* reporter)
     reporter->SendDirectMessage(reportAfkResult.Write());
 }
 
-uint8 Player::GetStartLevel(uint8 race, uint8 playerClass, Optional<int32> characterTemplateId) const
+uint8 Player::GetStartLevel(uint8 race, uint8 playerClass, int32 characterTemplateId) const
 {
     uint8 startLevel = sWorld->getIntConfig(CONFIG_START_PLAYER_LEVEL);
     if (sChrRacesStore.AssertEntry(race)->GetFlags().HasFlag(ChrRacesFlag::IsAlliedRace) || race == RACE_DRACTHYR_ALLIANCE || race == RACE_DRACTHYR_HORDE)
@@ -24515,7 +24550,7 @@ uint8 Player::GetStartLevel(uint8 race, uint8 playerClass, Optional<int32> chara
     {
         if (m_session->HasPermission(rbac::RBAC_PERM_USE_CHARACTER_TEMPLATES))
         {
-            if (CharacterTemplate const* charTemplate = sCharacterTemplateDataStore->GetCharacterTemplate(*characterTemplateId))
+            if (CharacterTemplate const* charTemplate = sCharacterTemplateDataStore->GetCharacterTemplate(characterTemplateId))
                 startLevel = std::max(charTemplate->Level, startLevel);
         }
         else
@@ -25198,10 +25233,10 @@ void Player::SendInitialPacketsAfterAddToMap()
     if (HasAuraType(SPELL_AURA_HOVER))
         setCompoundState.StateChanges.emplace_back(SMSG_MOVE_SET_HOVERING, m_movementCounter++);
 
-    if (HasAuraType(SPELL_AURA_FLY) || HasAuraType(SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED) || HasAuraType(SPELL_AURA_ADV_FLYING))
+    if (HasAuraType(SPELL_AURA_FLY) || HasAuraType(SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED) || m_unitData->FlightCapabilityID)
         setCompoundState.StateChanges.emplace_back(SMSG_MOVE_SET_CAN_FLY, m_movementCounter++);
 
-    if (HasAuraType(SPELL_AURA_ADV_FLYING))
+    if (m_unitData->FlightCapabilityID)
         setCompoundState.StateChanges.emplace_back(SMSG_MOVE_SET_CAN_ADV_FLY, m_movementCounter++);
 
     if (HasAuraType(SPELL_AURA_MOD_ROOT_DISABLE_GRAVITY) || HasAuraType(SPELL_AURA_MOD_STUN_DISABLE_GRAVITY) || HasAuraType(SPELL_AURA_DISABLE_GRAVITY))
@@ -25210,7 +25245,7 @@ void Player::SendInitialPacketsAfterAddToMap()
     if (HasAuraType(SPELL_AURA_CAN_TURN_WHILE_FALLING))
         setCompoundState.StateChanges.emplace_back(SMSG_MOVE_SET_CAN_TURN_WHILE_FALLING, m_movementCounter++);
 
-    if (HasAura(SPELL_DH_DOUBLE_JUMP) || HasAuraType(SPELL_AURA_ADV_FLYING))
+    if (HasAura(SPELL_DH_DOUBLE_JUMP) || m_unitData->FlightCapabilityID)
         setCompoundState.StateChanges.emplace_back(SMSG_MOVE_ENABLE_DOUBLE_JUMP, m_movementCounter++);
 
     if (HasAuraType(SPELL_AURA_IGNORE_MOVEMENT_FORCES))
